@@ -1,7 +1,7 @@
 // model.js: part of podkop-manager's web interface (see app.js)
 
 import { S } from "./state.js";
-import { asList, h, isLink, longWhen, plural } from "./ui.js";
+import { ago, asList, h, isLink, longWhen, plural } from "./ui.js";
 import { countryName } from "./usage.js";
 
 // --- podkop's settings: rules, diffs, labels -----------------------------------------------
@@ -107,9 +107,10 @@ export function ruleNow(rt, sec, devices) {
   const tag = g.now === `${sec.name}-urltest-out` && ut ? ut.now : g.now;
   const server = (rt.proxies.servers || []).find((x) => x.name === tag);
   const pinned = ((rt.status && rt.status.pins) || []).some((p) => p.section === sec.name);
+  const switched = ((rt.status && rt.status.switched) || []).some((p) => p.section === sec.name && p.server === tag);
   const name = (rt.names || {})[tag] || tag;
   return { text: server && server.delay ? `${name}, ${server.delay} ms` : name,
-    mode: pinned ? "pinned" : o.proxy_config_type === "urltest" ? "auto" : "" };
+    mode: pinned ? "pinned" : switched ? "switched" : o.proxy_config_type === "urltest" ? "auto" : "" };
 }
 
 // is the rule working now, in one word and one reason: {cls: ok|warn|bad|"", text}
@@ -125,7 +126,18 @@ export function ruleHealth(rt, sec) {
   const down = ((st.watched || []).filter((x) => x.section === sec.name && x.state === "down"));
   if (down.length) return { cls: "warn", text: `watched server ${down.map((x) => x.name).join(", ")} does not answer` };
   if (o.connection_type === "proxy" && !g) return { cls: "", text: "" };
-  return { cls: "ok", text: "working" };
+  // green only while the rule's sites answer through podkop (site checks)
+  const sc = rt.sites || {};
+  if (sc.off) return { cls: "ok", text: "working (site checks off)" };
+  if (sc.unsupported) return { cls: "gray", text: "not checked: site checks need podkop-agent 0.35.0 (Update agent)" };
+  const r = (sc.rules || {})[sec.name];
+  if (!sc.t || !r) return { cls: "gray", text: sc.error ? `site check failed: ${sc.error}` : "sites not checked yet" };
+  if (Date.now() / 1000 - sc.t > 3 * (sc.interval || 60) + 60) return { cls: "gray", text: `sites last checked ${ago(sc.t)}${sc.error ? `: ${sc.error}` : ""}` };
+  if (r.state === "none") return { cls: "gray", text: r.text };
+  // switched to another of its servers for a while (its own did not open its sites)
+  const sw = ((st.switched) || []).find((x) => x.section === sec.name);
+  const note = sw ? `; switched from ${(rt.names || {})[sw.from] || sw.from} to ${(rt.names || {})[sw.server] || sw.server} until ${new Date(sw.until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
+  return { cls: r.state, text: r.text + note };
 }
 
 // where a rule's traffic leaves to the internet: "DE, Germany · 203.0.113.5"
@@ -183,6 +195,8 @@ export const EVENT_TEXT = {
   settings_failed: (d) => `From the applied config: ${(d.done || []).join("; ") || "nothing"} set; not: ${(d.failed || []).join("; ")}`,
   server_down: (d) => `${d.section}: watched server ${d.name || d.server} does not answer (3 tests in a row)`,
   server_up: (d) => `${d.section}: watched server ${d.name} answers again${d.down_for ? ` after ${Math.round(d.down_for / 60)} min` : ""}`,
+  server_switched: (d) => `${d.section}: ${d.from_name || d.from} did not open ${d.site}; switched to ${d.to_name || d.to} for ${Math.round((d.lease || 1800) / 60)} min`,
+  server_switch_ended: (d) => `${d.section}: back to automatic choice${d.reason === "time" ? "" : d.reason === "asked" ? " (asked)" : " (its servers were reloaded)"}`,
   watched: (d) => (d.servers ? `${plural(d.servers, "server")} watched` : "No server watched"),
   zapret_removed: () => "zapret removed from the router (agent 0.32): its rules use their servers",
   vpn_restart: (d) => `VPN: gateway ${d.gateway} stopped answering, reconnecting`,
@@ -241,7 +255,7 @@ export const EVENT_DOT = {
   heal_probe_failed: "bad", heal_no_probe: "warn", stale_probe_not_used: "warn",
   agent_upgraded: "ok", agent_upgrade_failed: "bad", scheduled: "accent", schedule_failed: "bad",
   pinned: "accent", pin_cleared: "accent", pin_restored: "accent",
-  server_down: "bad", server_up: "ok",
+  server_down: "bad", server_up: "ok", server_switched: "warn", server_switch_ended: "accent",
 };
 
 export function serverName(section, tag) {

@@ -106,6 +106,18 @@ that already runs there are taken into **Keys and usage** and the rules.
 - **Nightly probe** (time, apply by itself, TLS fingerprint, where servers
   are tested): in every rule that takes links from the probe, under its
   parameters. It is one run for all those rules, so the settings are shared.
+- **Site checks** (on by default, **Connection health → Site checks**,
+  agent 0.35): every minute (30 s to 10 min) the router opens each proxy
+  and VPN rule's sites the way a LAN device does (the router's DNS, then
+  HTTPS through podkop). A rule's dot is green only while they answer,
+  yellow when some fail, red when none answer, gray when not checked. A
+  rule's site is its first domain or its community list's site; give a rule
+  up to 3 sites of its own on the same card. The requests start on the
+  router, so rules limited to some devices do not see them. When none of a
+  URLTest rule's sites opens twice in a row, or its server times out 3 times
+  in 5 minutes in sing-box's log, the rule moves to the fastest of its
+  servers that opens the site, for 30 minutes (RAM only; pinned rules are
+  left alone; **Back to automatic** on Overview ends it).
 - **Self-heal** (on by default, **Connection health → Self-heal**): the
   router tests the server each URLTest rule uses every 30 s; when none of the
   rule's own servers answers in two checks in a row (30–75 s) while the

@@ -12,7 +12,7 @@
 # $SSH_ORIGINAL_COMMAND, requests come as JSON on stdin, answers go as JSON to
 # stdout: {"v":1,"ok":true,"data":...} or {"v":1,"ok":false,"error":{...}}.
 
-AGENT_VERSION="0.34.0"
+AGENT_VERSION="0.35.0"
 PROTO=1
 ETC=/etc/podkop-agent
 RUN=/tmp/podkop-agent
@@ -36,9 +36,9 @@ reply() { printf '{"v":%s,"ok":true,"data":%s}\n' "$PROTO" "${1:-null}"; exit 0;
 
 capabilities() {
   if command -v cmd_diagnostics >/dev/null 2>&1 && command -v cmd_eligibility >/dev/null 2>&1; then
-    if command -v heal_check >/dev/null 2>&1; then printf '["diagnostics","eligibility","heal","strict","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch"]'
-    else printf '["diagnostics","eligibility","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch"]'; fi
-  else printf '["resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch"]'; fi
+    if command -v heal_check >/dev/null 2>&1; then printf '["diagnostics","eligibility","heal","strict","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch"]'
+    else printf '["diagnostics","eligibility","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch"]'; fi
+  else printf '["resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check"]'; fi
 }
 
 # fail <code> <message> [details json]
@@ -1063,6 +1063,7 @@ daemon() {
     _pid=$(singbox_pid)
     if [ -n "$_pid" ]; then
       if command -v reliability_expire >/dev/null 2>&1; then reliability_expire; fi
+      swap_round
       # dead groups, every 30 s
       _heal=$(( (_heal + 1) % 2 ))
       if [ "$_heal" = 0 ] && command -v heal_check >/dev/null 2>&1 && clock_ok; then heal_check; fi
@@ -1601,6 +1602,118 @@ zapret_leftovers() {
   event zapret_removed '{}'
 }
 
+# --- a rule's sites fail through its server: another server, for a while ------------------
+#
+# podkop's URLTest keeps a server while it answers its one small test request,
+# even when real connections through it time out. The manager notices (its
+# site checks, sing-box's own errors) and asks the router to test every
+# server of the rule with the site that failed; the rule's selector goes to
+# the fastest one that opens it, in RAM only, for a while (a lease), and then
+# back to podkop's own choice. A reload of sing-box (an apply, self-heal)
+# starts the selectors anew and ends it too. Pinned rules are left alone.
+# $RUN/swap: <section>\t<server>\t<until>\t<from>\t<site>, one per line
+
+SWAP_TIMEOUT=5000    # ms for a server to open the site
+
+swap_active() { awk -F "$TAB" -v s="$1" '$1 == s { f = 1 } END { exit !f }' "$RUN/swap" 2>/dev/null; }
+
+# swap_drop <section> <reason>: its record goes (event server_switch_ended)
+swap_drop() {
+  ( flock 6; awk -F "$TAB" -v s="$1" '$1 != s' "$RUN/swap" > "$RUN/swap.t" 2>/dev/null; mv "$RUN/swap.t" "$RUN/swap"
+    [ -s "$RUN/swap" ] || rm -f "$RUN/swap" ) 6> "$RUN/swap.lock"
+  event server_switch_ended "$(jq -nc --arg s "$1" --arg r "$2" '{section: $s, reason: $r}')"
+}
+
+# swap_round (the daemon, every round): a lease that ran out goes back to
+# podkop's own choice; a selector that moved (a reload, a pin, the kill
+# switch) ends the record
+swap_round() {
+  [ -s "$RUN/swap" ] || return 0
+  _xp=$(proxies) && [ -n "$_xp" ] || return 0
+  _xn=$(date +%s)
+  cp "$RUN/swap" "$RUN/swap.r"
+  while IFS="$TAB" read -r _xs _xt _xu _xf _xw; do
+    [ -n "$_xs" ] || continue
+    if [ "$(printf '%s' "$_xp" | jq -r --arg g "$_xs-out" '.proxies[$g].now // ""')" != "$_xt" ]; then
+      swap_drop "$_xs" replaced
+    elif [ "$_xn" -ge "${_xu:-0}" ] && select_server "$_xs" "$_xs-urltest-out"; then
+      swap_drop "$_xs" time
+    fi
+  done < "$RUN/swap.r"
+  rm -f "$RUN/swap.r"
+}
+
+swaps_json() {
+  if [ -s "$RUN/swap" ]; then
+    jq -Rsc 'split("\n") | map(select(. != "") | split("\t")
+      | {section: .[0], server: .[1], until: (.[2] | tonumber? // 0), from: .[3], site: .[4]})' "$RUN/swap"
+  else echo '[]'; fi
+}
+
+# server-switch <section>: stdin {"url": "https://<site>/", "lease": s} -> every
+# server of the rule's URLTest group tested with the site; the rule goes to
+# the fastest that opens it, unless its server opens it now or none does ->
+# {section, switched, from, to, reason, results: {server: ms or 0}}
+# server-switch <section> auto: back to podkop's own choice now
+cmd_server_switch() {
+  _s=${1:-}
+  case "$_s" in ""|*[!A-Za-z0-9_]*) fail bad_request "section name expected" ;; esac
+  command -v clash_get >/dev/null 2>&1 || fail unsupported "reinstall the agent"
+  mkdir -p "$RUN"
+  if [ "${2:-}" = auto ]; then
+    swap_active "$_s" || reply "$(jq -nc --arg s "$_s" '{section: $s, switched: false, reason: "not switched"}')"
+    select_server "$_s" "$_s-urltest-out" || fail clash "could not switch $_s-out back (is podkop running?)"
+    swap_drop "$_s" asked
+    reply "$(jq -nc --arg s "$_s" '{section: $s, switched: true, to: "auto"}')"
+  fi
+  _rq=$(head -c 4096)
+  _u=$(printf '%s' "$_rq" | jq -r '.url // ""' 2>/dev/null)
+  _l=$(printf '%s' "$_rq" | jq -r '.lease // 1800' 2>/dev/null)
+  case "$_u" in https://?*) ;; *) fail bad_request "an https:// address expected" ;; esac
+  case "$_u" in *[!A-Za-z0-9.:/_?=%-]*) fail bad_request "an https:// address expected" ;; esac
+  case "$_l" in ""|*[!0-9]*) fail bad_request "lease in seconds expected" ;; esac
+  [ "$_l" -ge 60 ] && [ "$_l" -le 7200 ] || fail bad_request "lease of 60 to 7200 seconds expected"
+  flock -n "$RUN/apply.lock" true || fail busy "configuration is being applied"
+  # the provider's line is down: every server fails, none would be better
+  ! command -v heal_wan >/dev/null 2>&1 || heal_wan || fail wan_down "the provider's line does not answer"
+  [ "$(config_json | jq -r --arg s "$_s" '.sections[] | select(.name == $s) | .options.proxy_config_type // ""')" = urltest ] ||
+    fail bad_request "section $_s does not choose its server by URLTest"
+  grep -q "^$_s$TAB" "$ETC/pins" 2>/dev/null && fail pinned "section $_s has a pinned server"
+  _p=$(proxies) && [ -n "$_p" ] || fail podkop_down "the Clash API does not answer (is podkop running?)"
+  _cfg=$(uci -q get podkop.settings.config_path); [ -n "$_cfg" ] || _cfg=/etc/sing-box/config.json
+  # the server it uses now, and its servers the selector can take
+  _now=$(printf '%s' "$_p" | jq -r --arg s "$_s" '.proxies["\($s)-out"].now // "" | if . == "\($s)-urltest-out" then empty else . end')
+  [ -n "$_now" ] || _now=$(printf '%s' "$_p" | jq -r --arg s "$_s" '.proxies["\($s)-urltest-out"].now // ""')
+  case "$_now" in *-strict-out) fail closed "the kill switch of $_s is closed: none of its servers answers" ;; esac
+  _d=$(mktemp -d "$RUN/switch.XXXXXX") || fail error "cannot create test directory"
+  jq -r --arg g "$_s-urltest-out" '.outbounds[]? | select(.tag == $g) | ((.outbounds // []) + (.fallbacks // []))[:12][]' "$_cfg" | {
+    while IFS= read -r _m; do
+      case "$_m" in ""|*[!A-Za-z0-9_-]*) continue ;; esac
+      printf '%s' "$_p" | jq -e --arg g "$_s-out" --arg m "$_m" '.proxies[$g].all // [] | index($m)' >/dev/null || continue
+      ( _r=$(clash_get "/proxies/$_m/delay" --data-urlencode "url=$_u" --data "timeout=$SWAP_TIMEOUT" 2>/dev/null |
+          jq -r '.delay // 0' 2>/dev/null)
+        printf '%s\t%s\n' "$_m" "${_r:-0}" > "$_d/$_m" ) &
+    done
+    wait; }     # (the tests run in this pipeline's shell: they are waited for here)
+  _res=$(cat "$_d"/* 2>/dev/null | jq -Rsc 'split("\n") | map(select(. != "") | split("\t") | {key: .[0], value: (.[1] | tonumber? // 0)}) | from_entries')
+  rm -rf "$_d"
+  [ -n "$_res" ] || _res='{}'
+  _best=$(printf '%s' "$_res" | jq -r --arg n "$_now" 'to_entries | map(select(.value > 0 and .key != $n)) | sort_by(.value) | first | .key // ""')
+  _base=$(jq -nc --arg s "$_s" --arg f "$_now" --argjson r "$_res" '{section: $s, from: $f, results: $r}')
+  if [ "$(printf '%s' "$_res" | jq -r --arg n "$_now" '.[$n] // 0')" != 0 ]; then
+    reply "$(printf '%s' "$_base" | jq -c '. + {switched: false, reason: "its server opens the site now"}')"
+  fi
+  [ -n "$_best" ] || reply "$(printf '%s' "$_base" | jq -c '. + {switched: false, reason: "none of its servers opens the site"}')"
+  select_server "$_s" "$_best" || fail clash "could not switch $_s-out to $_best"
+  _w=${_u#https://}; _w=${_w%%/*}
+  ( flock 6; { awk -F "$TAB" -v s="$_s" '$1 != s' "$RUN/swap" 2>/dev/null
+               printf '%s\t%s\t%s\t%s\t%s\n' "$_s" "$_best" "$(( $(date +%s) + _l ))" "$_now" "$_w"; } > "$RUN/swap.t"
+    mv "$RUN/swap.t" "$RUN/swap" ) 6> "$RUN/swap.lock"
+  event server_switched "$(jq -nc --arg s "$_s" --arg f "$_now" --arg t "$_best" --arg w "$_w" --argjson l "$_l" \
+    '{section: $s, from: $f, to: $t, site: $w, lease: $l}')"
+  reply "$(printf '%s' "$_base" | jq -c --arg t "$_best" '. + {switched: true, to: $t}')"
+}
+
 # --- watched servers: an alert when one stops answering ------------------------------------
 #
 # $ETC/watched: "<section><TAB><md5 of the link><TAB><name>" per line, set by the
@@ -1770,6 +1883,7 @@ cmd_status() {
     --slurpfile px "$RUN/status.$$.px" --argjson v6 "$(ipv6_json)" --argjson dns "$(dns_json)" \
     --arg now "$(date +%s)" --arg clk "$(clock_ok && echo 1 || echo 0)" --argjson swatch "$_sw" \
     --argjson safe "$(safe_json)" --argjson prot "$(protected_json)" --argjson sent "$(sentinel_json)" \
+    --argjson swaps "$(swaps_json)" \
     --arg beat "$(_b=$(date -r "$RUN/beat" +%s 2>/dev/null) && echo $(( $(date +%s) - _b )))" \
     --arg fdn "$([ -z "$_pid" ] || ls "/proc/$_pid/fd" 2>/dev/null | wc -l)" \
     --arg fdm "$([ -z "$_pid" ] || awk '/^Max open files/ { print $4 }' "/proc/$_pid/limits" 2>/dev/null)" \
@@ -1781,7 +1895,7 @@ cmd_status() {
       singbox: {version: $fixed.singbox, features: $fixed.features,
                 fds: (if ($fdn | tonumber? // 0) > 0 then {open: ($fdn | tonumber), limit: ($fdm | tonumber? // null)} else null end)},
       fingerprint: $fp, last_good: $lg, pins: $pins, probe: {state: $probe, version: $fixed.probe, cron: $pcron},
-      engine: $fixed.engine, heal: $heal, proxies: $px[0], ipv6: $v6, watched: $swatch,
+      engine: $fixed.engine, heal: $heal, proxies: $px[0], ipv6: $v6, watched: $swatch, switched: $swaps,
       daemon: {beat: ($beat | tonumber? // null)}, safe_mode: $safe, protected: $prot, sentinel: $sent,
       failsafe: (if $fs == "" then null else {time: $fst, message: $fs} end)}')
   rm -f "$RUN/status.$$.px"
@@ -2367,6 +2481,53 @@ cmd_resolve() {
     done | jq -Rsc 'split("\n") | map(select(. != "") | split("\t") | {key: .[0], value: .[1]}) | from_entries')"
 }
 
+# site_try <domain>: one request the way a LAN device makes it: the router's
+# DNS (dnsmasq, which asks podkop) and then HTTPS to the address it gave,
+# through podkop's routing (its addresses 198.18.0.0/15 are taken by podkop
+# for the router's own traffic too) -> "<ip>\t<curl exit>\t<http code>\t<seconds>\t<subnet>";
+# subnet 1: a real address in podkop_subnets (a rule by subnet), which podkop takes too
+site_try() {
+  _si=$(nslookup -timeout=3 "$1" 127.0.0.1 2>/dev/null | awk '/^Name:/ { n = 1; next } n && /^Address/ { sub(/^Address[^:]*: */, ""); sub(/ .*/, ""); if ($0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { print; exit } }')
+  [ -n "$_si" ] || { printf '\t6\t0\t0\t0\n'; return; }
+  # HEAD: any answer of the site is enough, and nothing big is downloaded
+  _sr=$(curl --noproxy '*' -sI -o /dev/null --connect-timeout 5 --max-time 10 --resolve "$1:443:$_si" \
+    -w '%{http_code}\t%{time_total}' "https://$1/" 2>/dev/null); _sc=$?
+  [ -n "$_sr" ] || _sr="0${TAB}0"
+  _sn=0
+  case "$_si" in 198.18.*|198.19.*) ;; *) ! nft get element inet PodkopTable podkop_subnets "{ $_si }" >/dev/null 2>&1 || _sn=1 ;; esac
+  printf '%s\t%s\t%s\t%s\n' "$_si" "$_sc" "$_sr" "$_sn"
+}
+
+# site-check: stdin {"domains": [names]} -> {name: {ip, exit, code, seconds, subnet}},
+# four at a time; a failed name is tried once more (one lost request is not a
+# broken site). Nothing is written outside RAM.
+cmd_site_check() {
+  _rq=$(head -c 16384)
+  printf '%s' "$_rq" | jq -e '.domains | type == "array" and length <= 64 and all(type == "string")' >/dev/null 2>&1 ||
+    fail bad_request 'expected {"domains": [...]}, up to 64'
+  # podkop restarting: every request would fail, which says nothing about the sites
+  flock -n "$RUN/apply.lock" true || fail busy "configuration is being applied"
+  _d=$(mktemp -d "$RUN/sites.XXXXXX") || fail error "cannot create check directory"
+  printf '%s' "$_rq" | jq -r '.domains | unique | .[]' | {
+    _n=0
+    while IFS= read -r _h; do
+      case "$_h" in ""|.*|-*|*..*|*[!A-Za-z0-9.-]*) continue ;; esac
+      (
+        _o=$(site_try "$_h")
+        [ "$(printf '%s' "$_o" | cut -f 2)" = 0 ] || { sleep 1; _o=$(site_try "$_h"); }
+        printf '%s\t%s\n' "$_h" "$_o" > "$_d/$_h"
+      ) &
+      _n=$((_n + 1)); [ $((_n % 4)) = 0 ] && wait
+    done
+    wait
+  }
+  _r=$(cat "$_d"/* 2>/dev/null | jq -Rsc 'split("\n") | map(select(. != "") | split("\t")
+    | {key: .[0], value: {ip: .[1], exit: (.[2] | tonumber? // 0), code: (.[3] | tonumber? // 0),
+                          seconds: (.[4] | tonumber? // 0), subnet: (.[5] == "1")}}) | from_entries')
+  rm -rf "$_d"
+  reply "$_r"
+}
+
 # devices: what is on the LAN, for the Devices page: DHCP leases, the fixed
 # leases of /etc/config/dhcp and the neighbours seen on podkop's source
 # interfaces (a device with an address of its own has no lease).
@@ -2528,6 +2689,8 @@ case "$_cmd" in
   heal-links)    command -v cmd_heal_links >/dev/null || fail unsupported "reinstall agent for self-heal"; cmd_heal_links ;;
   strict)        command -v cmd_strict >/dev/null || fail unsupported "reinstall agent for strict rules"; cmd_strict ;;
   resolve)       cmd_resolve ;;
+  site-check)    cmd_site_check ;;
+  server-switch) cmd_server_switch "$@" ;;
   devices)       cmd_devices ;;
   route)         cmd_route ;;
   sections)      cmd_sections ;;
@@ -2576,7 +2739,7 @@ case "$_cmd" in
       _run-upgrade) run_upgrade "$1" ;;
     esac ;;
   help|-h|--help)
-    echo "podkop-agent $AGENT_VERSION: status config-get validate apply job pin proxies exit-ip exit-ips delays logs watch service probe-start probe-status probe-config probe-cron sub-info probe-nodes traffic sections diagnostics eligibility heal heal-off heal-links strict protect safe-mode resolve ipv6 vpn upgrade uninstall version" ;;
+    echo "podkop-agent $AGENT_VERSION: status config-get validate apply job pin proxies exit-ip exit-ips delays logs watch service probe-start probe-status probe-config probe-cron sub-info probe-nodes traffic sections diagnostics eligibility heal heal-off heal-links strict protect safe-mode resolve site-check server-switch ipv6 vpn upgrade uninstall version" ;;
   *) fail bad_request "unknown command $_cmd" ;;
 esac
 # end of podkop-agent

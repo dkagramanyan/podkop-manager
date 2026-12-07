@@ -70,6 +70,7 @@ export async function viewReliability(main, id) {
   let enabled, automatic, interval, cooldown, save, reset, settingsNote;
   let query = "", source = "all", kind = "all";
   let heal = null, healDraft = null, healSaving = false, ipv6Saving = false, dnsSaving = false;
+  let sites = null, siteDraft = null, siteSaving = false;
   const opened = new Set();
   const endpoint = `/api/routers/${id}/reliability`;
   const table = (headers, rows) => h("div", { class: "scroll-x" }, h("table", {},
@@ -87,10 +88,10 @@ export async function viewReliability(main, id) {
     extra ? h("span", { class: "small muted" }, extra) : null), h("div", { class: "health-detail-body stack" }, body));
   const load = async () => {
     const token = ++request;
-    const [next, nextHeal] = await Promise.all([api("GET", `${endpoint}?hours=${hours}`),
-      api("GET", `/api/routers/${id}/heal`).catch(() => null)]);
+    const [next, nextHeal, nextSites] = await Promise.all([api("GET", `${endpoint}?hours=${hours}`),
+      api("GET", `/api/routers/${id}/heal`).catch(() => null), api("GET", `/api/routers/${id}/site-checks`).catch(() => null)]);
     if (left || token !== request) return;
-    data = next; heal = nextHeal; draw();
+    data = next; heal = nextHeal; sites = nextSites; draw();
   };
   const markDirty = () => { dirty = true; syncSettings(); };
   const syncSettings = () => {
@@ -211,6 +212,53 @@ export async function viewReliability(main, id) {
       h("div", { class: "col" }, h("h2", {}, "Devices' own DNS"),
         h("p", { class: "small muted" }, "A rule by domain works because the router's DNS answers with an address that leads into podkop. A device that asks another DNS server (a browser's secure DNS, a fixed 8.8.8.8) gets the site's real address and reaches it directly, past the rule and its kill switch.")),
       body);
+  };
+  // Site checks: the router opens a few sites of each proxy and VPN rule the
+  // way a LAN device does; a rule is green only while they answer
+  const siteCard = () => {
+    if (!sites) return null;
+    const d = siteDraft || (siteDraft = { enabled: sites.settings.enabled, interval: sites.settings.interval, autoSwitch: sites.settings.auto_switch !== false,
+      text: Object.fromEntries(Object.keys(sites.rules).map((r) => [r, (sites.settings.domains[r] || []).join(" ")])) });
+    const latest = (getRouter(id).sites || sites.latest || {}).rules || {};
+    const save = async () => {
+      siteSaving = true; draw();
+      const domains = {};
+      for (const [r, t] of Object.entries(d.text)) { const v = t.split(/[\s,]+/).filter(Boolean); if (v.length) domains[r] = v; }
+      try {
+        await api("PUT", `/api/routers/${id}/site-checks`, { enabled: d.enabled, interval: d.interval, auto_switch: d.autoSwitch, domains });
+        siteDraft = null; toast("Site checks saved"); await load();
+      } catch (err) { toast(err.message, true); }
+      finally { siteSaving = false; if (!left) draw(); }
+    };
+    const result = (r) => {
+      const x = latest[r];
+      if (!d.enabled || !x) return h("span", { class: "small muted" }, d.enabled ? "not checked yet" : "–");
+      return h("span", { class: "row small", style: "gap: 6px; flex-wrap: nowrap" },
+        h("span", { class: `dot sm ${x.state === "none" ? "gray" : x.state}` }), h("span", {}, x.text));
+    };
+    return h("section", { class: "card pad stack", "aria-label": "Site checks" },
+      h("div", { class: "col" }, h("h2", {}, "Site checks"),
+        h("p", { class: "small muted" }, "The router opens the sites of each proxy and VPN rule the way a device on the LAN does: it asks the router's DNS, then makes an HTTPS request through podkop. A rule's site is its first domain (or its community list's site) unless you give it up to 3 below. A rule is green only while all its sites answer (any HTTP answer counts, a 403 too); yellow when some fail, red when none answer, gray when it is not checked. A site the DNS answers with its real address goes around podkop and counts as failing. The router's own requests do not match rules limited to some devices.")),
+      !sites.supported ? h("div", { class: "row" }, h("span", { class: "small muted" }, "Needs podkop-agent 0.35.0 or newer on the router."),
+        h("button", { class: "btn", onclick: () => updateAgent(id, load) }, "Update agent")) : null,
+      h("div", { class: "row" },
+        h("label", { class: "check" }, h("input", { type: "checkbox", checked: d.enabled, disabled: siteSaving,
+          onchange: (e) => { d.enabled = e.target.checked; draw(); } }), "Check the rules' sites"),
+        h("label", { class: "small", style: "display: inline-flex; align-items: center; gap: 6px" }, "every",
+          h("select", { class: "input", disabled: siteSaving || !d.enabled, onchange: (e) => { d.interval = Number(e.target.value); } },
+            [30, 60, 120, 300, 600].map((v) => h("option", { value: v, selected: v === d.interval }, v < 60 ? `${v} s` : `${v / 60} min`))))),
+      h("label", { class: "check" }, h("input", { type: "checkbox", checked: d.autoSwitch, disabled: siteSaving,
+        onchange: (e) => { d.autoSwitch = e.target.checked; } }),
+        h("span", { class: "col" }, h("span", {}, "Move a rule to another of its servers when its server fails"),
+          h("span", {}, "When none of a URLTest rule's sites opens in 2 checks in a row, or its server times out 3 times in 5 minutes in sing-box's log, the router tests each of the rule's servers with the site and moves the rule to the fastest one that opens it, for 30 minutes (in memory only; pinned rules are left alone). podkop's own choice comes back after that, or at once with Back to automatic on Overview."))),
+      Object.keys(sites.rules).length ? table(["Rule", "Sites (empty: its first domain)", "Last check"], Object.keys(sites.rules).map((r) => [
+        h("span", { class: "mono" }, r),
+        h("input", { class: "input mono", value: d.text[r] || "", disabled: siteSaving, "aria-label": `Sites of ${r}`,
+          placeholder: (sites.auto[r] || {}).domains?.join(" ") || "none found: type up to 3 sites",
+          oninput: (e) => { d.text[r] = e.target.value; } }),
+        result(r)])) : h("p", { class: "empty" }, "No proxy or VPN rules."),
+      h("div", { class: "row" }, h("button", { class: "btn primary", disabled: siteSaving, onclick: save }, siteSaving ? "Saving…" : "Save"),
+        h("button", { class: "btn", disabled: siteSaving, onclick: () => { siteDraft = null; draw(); } }, "Discard changes")));
   };
   // Self-heal: a URLTest group whose own servers all fail borrows working
   // servers on the router and the probe runs; sections switched off are left alone.
@@ -381,7 +429,7 @@ export async function viewReliability(main, id) {
     const kids = [...content.children];         // the head, the verdict, then the checks' cards
     kids[1].after(tabs);
     if (tab !== "checks") for (const k of kids.slice(2)) k.remove();
-    put(page, content, tab === "checks" ? null : [healCard(), ipv6Card(), dnsCard(),
+    put(page, content, tab === "checks" ? null : [siteCard(), healCard(), ipv6Card(), dnsCard(),
       h("section", { class: "card pad stack" }, disclose("settings", "Monitoring and recovery settings", settingsForm)),
       h("section", { class: "card pad stack" }, disclose("kuma", "Uptime Kuma integration", [
         h("p", {}, "Use a Kuma Webhook notification with its default JSON body. Events are correlated with router checks; notifications alone never trigger proxy changes."),

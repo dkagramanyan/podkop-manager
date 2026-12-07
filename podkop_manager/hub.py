@@ -20,7 +20,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import backup, configs, notify, podkop, usage, reliability
+from . import backup, configs, notify, podkop, usage, reliability, sites
 from .agent import AGENT_FILES, Agent, AgentError, check_forward, connection_support, require_connection_support
 from .db import DB
 
@@ -148,13 +148,19 @@ class RouterRuntime:
         self.probe_cache: tuple | None = None       # (time, the router's probe-status)
         self.scheduled: list = []                   # changes waiting for their time: {id, due, note, changes}
         self.undone: dict | None = None             # the last change from the web that did not stay: {version, state, message, t}
+        self.sites: dict = {}                       # the last site check: {t, interval, rules: {rule: verdict}} or {error, t}
+        self.site_wake = asyncio.Event()            # its settings changed: check now
+        self.site_fails: dict[str, int] = {}        # rule -> site checks in a row in which none of its sites opened
+        self.server_errors: dict[str, list] = {}    # server -> times of its timeouts in sing-box's log, with the destination
+        self.switch_after: dict[str, float] = {}    # rule -> no switch try before this time
 
     def snapshot(self) -> dict:
         return {"id": self.id, "name": self.row["name"], "host": self.row["host"], "port": self.row["port"],
                 "online": self.online, "error": self.error, "checked": self.checked, "down_since": self.down_since,
                 "status": self.status, "proxies": self.proxies, "names": self.names,
                 "draft": self.draft, "alert": self.alert, "usage": self.usage, "exits": self.exits,
-                "connection_check": self.connection_check, "scheduled": self.scheduled, "undone": self.undone}
+                "connection_check": self.connection_check, "scheduled": self.scheduled, "undone": self.undone,
+                "sites": self.sites}
 
 
 class Hub:
@@ -223,7 +229,8 @@ class Hub:
         except ValueError as e:      # odd old probe options: leave the rules as they are
             log.warning("router %s: old probe settings not converted: %s", rt.id, e)
         rt.tasks = [asyncio.create_task(self._poll_loop(rt)), asyncio.create_task(self._watch_loop(rt)),
-                    asyncio.create_task(self._usage_loop(rt)), asyncio.create_task(self._connection_loop(rt))]
+                    asyncio.create_task(self._usage_loop(rt)), asyncio.create_task(self._connection_loop(rt)),
+                    asyncio.create_task(self._site_loop(rt))]
         return rt
 
     async def _stop_router(self, rid: int) -> None:
@@ -470,9 +477,12 @@ class Hub:
             self.db.add_log(rt.id, line, p["source"], p["level"])
             if p["level"] != "noise" and (observation := reliability.log_observation(line)):
                 self.observe(rt, "router", observation)
+                self._server_error(rt, observation)
             self.publish({"type": "log", "router_id": rt.id, "line": line, "t": time.time(), **p})
             return
         data = {k: v for k, v in m.items() if k not in ("id", "t", "type")}
+        if typ == "server_switched":        # the servers' names, for the message and the events list
+            data.update(from_name=rt.names.get(data.get("from"), data.get("from")), to_name=rt.names.get(data.get("to"), data.get("to")))
         self.db.add_event(rt.id, typ, dict(data, agent_time=m.get("t")))
         if typ in ALERT_EVENTS:
             rt.alert = {"type": typ, "t": time.time()}
@@ -534,6 +544,101 @@ class Hub:
             except Exception:
                 log.exception("connection checks for router %s", rt.id)
             await asyncio.sleep(interval)
+
+    async def _site_loop(self, rt: RouterRuntime) -> None:
+        """Every N seconds (Connection health → Protection and settings) the
+        router opens a few sites of each proxy and VPN rule; its rules are
+        green on the pages only while they answer."""
+        while True:
+            opts = self.db.get_setting(f"site_checks:{rt.id}", sites.DEFAULTS)
+            try:
+                if not opts["enabled"]:
+                    rt.sites = {"off": True}
+                elif rt.online and rt.status:
+                    await self.check_sites(rt, opts)
+            except AgentError as e:
+                if e.code != "busy":        # an apply: the last result stays until the next round
+                    rt.sites = {**rt.sites, "error": e.message, "error_t": time.time()}
+                    self.publish({"type": "router", "router": rt.snapshot()})
+            except Exception:
+                log.exception("site checks for router %s", rt.id)
+            rt.site_wake.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                # (no result yet, e.g. the router's status not read: soon again)
+                await asyncio.wait_for(rt.site_wake.wait(), opts["interval"] if rt.sites.get("t") else min(15, opts["interval"]))
+
+    async def check_sites(self, rt: RouterRuntime, opts: dict) -> None:
+        if "site-check" not in ((rt.status.get("agent") or {}).get("capabilities") or []):
+            rt.sites = {"unsupported": True}
+            return
+        cfg = self.cached_config(rt) or await self.config(rt.id)
+        chosen = sites.picks(cfg["config"], opts.get("domains") or {})
+        domains = list(dict.fromkeys(d for p in chosen.values() for d in p["domains"]))
+        answers = {}
+        for i in range(0, len(domains), sites.MAX_DOMAINS):      # (the agent takes 64 at a time)
+            answers.update(await rt.agent.call("site-check", payload={"domains": domains[i:i + sites.MAX_DOMAINS]}, timeout=180))
+        rt.sites = {"t": time.time(), "interval": opts["interval"],
+                    "rules": {rule: dict(sites.verdict(p["domains"], answers), auto=p["auto"]) for rule, p in chosen.items()}}
+        self.publish({"type": "router", "router": rt.snapshot()})
+        # none of a rule's sites opened through podkop, twice in a row, while another rule's
+        # did (or it is the only rule checked): another of its servers. (A DNS answer that
+        # goes around podkop is not a server's fault.)
+        rules = rt.sites["rules"]
+        for rule, v in rules.items():
+            failed = v["state"] == "bad" and all(x.get("server") for x in v["sites"].values())
+            rt.site_fails[rule] = rt.site_fails.get(rule, 0) + 1 if failed else 0
+            others = [x["state"] for r, x in rules.items() if r != rule and x["state"] != "none"]
+            if (rt.site_fails[rule] >= sites.SWITCH_AFTER and opts.get("auto_switch", True)
+                    and (not others or "ok" in others)):
+                self._background(rt, self.switch_server(rt, rule, next(iter(v["sites"])), "its sites did not open"))
+
+    def _server_error(self, rt: RouterRuntime, obs: dict) -> None:
+        """A timeout through the server a URLTest rule uses now, in sing-box's
+        log: ERRORS of them in ERRORS_SECONDS, to 2 destinations at least (a
+        bad server fails everything; one dead site is not its fault) ->
+        another of its servers."""
+        if obs.get("kind") != "transport" or "deadline exceeded" not in obs.get("message", ""):
+            return
+        tag, cfg = obs.get("scope", ""), (rt.config or {}).get("config") or {}
+        rule = next((r for r, t in reliability.selections(cfg, rt.proxies).items() if t == tag), None)
+        if not rule or not self.db.get_setting(f"site_checks:{rt.id}", sites.DEFAULTS).get("auto_switch", True):
+            return
+        now, host = time.time(), obs.get("destination", "").rsplit(":", 1)[0]
+        seen = [x for x in rt.server_errors.get(tag, []) if now - x[0] < sites.ERRORS_SECONDS] + [(now, host)]
+        rt.server_errors[tag] = seen
+        if len(seen) >= sites.ERRORS and len({h for _, h in seen}) >= 2:
+            rt.server_errors.pop(tag, None)
+            # the rule's own site, else the site that failed last (a name, not an address)
+            names = [h for _, h in reversed(seen) if sites.NAME.fullmatch(h.lower())]
+            own = list((((rt.sites or {}).get("rules") or {}).get(rule) or {}).get("sites") or {})
+            site = (own or names or ["www.gstatic.com"])[0]
+            self._background(rt, self.switch_server(rt, rule, site, f"{tag} timed out {len(seen)} times in {sites.ERRORS_SECONDS // 60} min"))
+
+    async def switch_server(self, rt: RouterRuntime, rule: str, site: str, why: str) -> dict | None:
+        """The router tests each server of the rule with the site and moves the
+        rule to the fastest that opens it, for SWITCH_LEASE (agent server-switch).
+        At most one try per rule in SWITCH_PAUSE; URLTest rules only."""
+        now = time.time()
+        if now < rt.switch_after.get(rule, 0):
+            return None
+        sec = next((x for x in ((rt.config or {}).get("config") or {}).get("sections", []) if x.get("name") == rule), None)
+        if not sec or (sec.get("options") or {}).get("proxy_config_type") != "urltest":
+            return None
+        if "server-switch" not in (((rt.status or {}).get("agent") or {}).get("capabilities") or []):
+            return None
+        rt.switch_after[rule] = now + sites.SWITCH_PAUSE
+        try:
+            r = await rt.agent.call("server-switch", rule, payload={"url": f"https://{site}/", "lease": sites.SWITCH_LEASE}, timeout=60)
+        except AgentError as e:
+            log.info("router %s: %s not switched (%s): %s", rt.id, rule, why, e.message)
+            return None
+        log.info("router %s: %s (%s): %s", rt.id, rule, why, r)
+        if str(r.get("reason", "")).startswith("none"):     # the site itself, or every server: not soon again
+            rt.switch_after[rule] = time.time() + sites.NONE_PAUSE
+        if r.get("switched"):
+            rt.site_fails[rule] = 0
+            rt.wake.set()           # its new server on the pages at once
+        return r
 
     async def check_connections(self, rid: int) -> dict:
         rt = self.get(rid)

@@ -108,10 +108,20 @@ export async function viewRules(main, id, sub) {
   // on a narrow screen, where the page is under the list, it opens at the rule
   const wide = window.matchMedia("(min-width: 1100px)").matches;
   const was = S.from === `${id}/rules` ? window.scrollY : 0;
+  // the rules' dots follow the router (site checks change them every minute); not
+  // while a rule is dragged or the list has the keyboard
+  const follow = followRouter(w, id, `${id}/rules`);
+  const health = () => JSON.stringify(rulesOf(w.config).map((s) => ruleHealth(S.routers[id], s)));
+  let shown = health();
   S.view = {
     scroll: () => (wide ? was : sub ? editBox.getBoundingClientRect().top + window.scrollY - 12 : 0),
     leave: () => { w.drawBar = null; },
-    onRouter: followRouter(w, id, `${id}/rules`),
+    onRouter: (r) => {
+      follow(r);
+      if (r.id !== id || listBox.querySelector(".dragging") || listBox.contains(document.activeElement)) return;
+      const now = health();
+      if (now !== shown) { shown = now; drawList(); }
+    },
     // a probe started or finished: the rules that take its servers read them again
     onProbe: (m) => {
       if (m.router_id !== id || m.state === probeState) return;
