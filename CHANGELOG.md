@@ -5,7 +5,7 @@ podkop-agent and podkop-manager.
 
 ## 1.66.0 — 2026-12-07
 
-Site checks (agent 0.35.0, manager 0.53.0). Update the manager, then
+Site checks, and rules moved off servers that fail (agent 0.35.0, manager 0.53.0). Update the manager, then
 **Update agent** on each router.
 
 - **A rule is green only while its sites open.** Every minute (30 s to
@@ -31,6 +31,28 @@ Site checks (agent 0.35.0, manager 0.53.0). Update the manager, then
   sites time out takes the longest).
 - Limit: the requests start on the router, so rules limited to some
   devices (a VPN rule for one computer, say) do not see them.
+- **A rule leaves a server that answers podkop's speed test but not real
+  connections.** podkop's URLTest keeps a server while its one small test
+  request passes; on openwrt-main main-3-out timed out every real
+  connection for 28 minutes (Instagram, Apple, Google, chatgpt.com) and
+  youtube-3-out kept coming back while YouTube timed out. Now, when none of a
+  URLTest rule's sites opens in 2 site checks in a row, or its server times
+  out 3 times in 5 minutes in sing-box's log, the router tests each of the
+  rule's servers with that site (the destination that timed out, for the
+  log) and moves the rule to the fastest one that opens it, for 30 minutes,
+  in RAM only. Nothing moves when the rule's server opens the site again or
+  when no server does. podkop's own choice comes back after the 30 minutes,
+  after a reload of sing-box, or with **Back to automatic** on Overview.
+  Pinned rules are left alone; a kill switch still closes. At most one try
+  per rule in 5 minutes (30 after a try in which no server opened the site).
+  Not when the provider's line is down, when every checked rule fails at
+  once, when the DNS answer goes around podkop, or for timeouts to one
+  destination only (a bad server fails them all). A message is sent (event server_switched). Off with
+  one switch on the Site checks card. On openwrt-reserv, with youtube put on
+  its dead server youtube-4-out, the rule moved to the fastest of the six
+  others in one call.
+- The Rules page's dots follow the router live (before, only after opening
+  the page again).
 
 ## 1.65.0 — 2026-11-28
 

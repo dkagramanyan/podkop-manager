@@ -82,7 +82,9 @@ def test_agent_refuses_during_an_apply_and_bad_requests(tmp_path):
 def test_agent_lists_the_command():
     text = AGENT.read_text()
     assert "site-check)    cmd_site_check ;;" in text
-    assert text.count('"server-watch","site-check"]') == 3
+    assert text.count('"server-watch","site-check","server-switch"]') == 2      # (needs reliability.sh's Clash API calls)
+    assert text.count('"server-watch","site-check"]') == 1
+    assert "server-switch) cmd_server_switch" in text
 
 
 CONFIG = {"sections": [
@@ -204,3 +206,229 @@ def test_site_check_settings_api(tmp_path, monkeypatch):
         assert c.put("/api/routers/1/site-checks", headers=H, json={"interval": 7}).status_code == 400
         r = c.put("/api/routers/1/site-checks", headers=H, json={"enabled": False})
         assert r.status_code == 200 and rt.sites == {"off": True}
+
+
+# --- moving a rule to another of its servers (agent server-switch) -------------------------
+
+def _switch_code():
+    return subprocess.run(["sed", "-n", "/^# --- a rule's sites fail through its server/,/^# --- watched servers/p", str(AGENT)],
+                          capture_output=True, text=True, check=True).stdout
+
+
+# a main rule with three servers; delay.<tag> holds the ms a server opens the site in (none: it does not)
+SWITCH_STUBS = r'''
+RUN="$1/run"; ETC="$1/etc"; D="$1"; mkdir -p "$RUN" "$ETC"; TAB=$(printf '\t')
+reply() { printf '%s\n' "$1"; exit 0; }
+fail() { echo "$1: $2" >&2; exit 1; }
+event() { echo "$1 $2" >> "$D/events"; }
+flock() { [ "$1" = 6 ] || [ ! -f "$D/applying" ]; }
+uci() { echo "$D/sb.json"; }
+config_json() { echo '{"sections": [{"name": "main", "options": {"proxy_config_type": "urltest"}}, {"name": "one", "options": {"proxy_config_type": "url"}}]}'; }
+proxies() { cat "$D/proxies.json"; }
+clash_get() { t=${1#/proxies/}; t=${t%/delay}; [ -f "$D/delay.$t" ] && echo "{\"delay\": $(cat "$D/delay.$t")}" || echo '{"message": "timeout"}'; }
+select_server() { echo "$1 $2" >> "$D/selected"; jq --arg g "$1-out" --arg t "$2" '.proxies[$g].now = $t' "$D/proxies.json" > "$D/p.t" && mv "$D/p.t" "$D/proxies.json"; }
+'''
+
+SB = {"outbounds": [{"tag": "main-urltest-out", "type": "urltest", "outbounds": ["main-1-out", "main-2-out", "main-3-out"]}]}
+PROXIES = {"proxies": {"main-out": {"now": "main-urltest-out", "all": ["main-urltest-out", "main-1-out", "main-2-out", "main-3-out"]},
+                       "main-urltest-out": {"now": "main-3-out"}}}
+
+
+def _switch(tmp_path, body, stdin=""):
+    if not (tmp_path / "sb.json").exists():
+        (tmp_path / "sb.json").write_text(json.dumps(SB))
+        (tmp_path / "proxies.json").write_text(json.dumps(PROXIES))
+    return subprocess.run(["sh", "-c", SWITCH_STUBS + _switch_code() + body, "sh", str(tmp_path)], input=stdin,
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_agent_moves_the_rule_to_the_fastest_server_that_opens_the_site(tmp_path):
+    (tmp_path / "delay.main-1-out").write_text("400")
+    (tmp_path / "delay.main-2-out").write_text("250")          # main-3-out, the one it uses, does not open it
+    r = _switch(tmp_path, 'cmd_server_switch main', json.dumps({"url": "https://chatgpt.com/", "lease": 600}))
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out == {"section": "main", "from": "main-3-out", "to": "main-2-out", "switched": True,
+                   "results": {"main-1-out": 400, "main-2-out": 250, "main-3-out": 0}}
+    assert (tmp_path / "selected").read_text() == "main main-2-out\n"
+    s, t, until, frm, site = (tmp_path / "run/swap").read_text().strip().split("\t")
+    assert (s, t, frm, site) == ("main", "main-2-out", "main-3-out", "chatgpt.com") and int(until) > 0
+    ev = (tmp_path / "events").read_text()
+    assert ev.startswith("server_switched ") and '"to":"main-2-out"' in ev and '"lease":600' in ev
+    # status shows it; the kill switch's own round leaves it there
+    assert json.loads(_switch(tmp_path, 'swaps_json').stdout)[0]["server"] == "main-2-out"
+    assert _switch(tmp_path, 'swap_active main').returncode == 0 and _switch(tmp_path, 'swap_active other').returncode == 1
+    # back to podkop's own choice when asked
+    r = _switch(tmp_path, 'cmd_server_switch main auto')
+    assert json.loads(r.stdout)["to"] == "auto"
+    assert (tmp_path / "selected").read_text().splitlines()[-1] == "main main-urltest-out"
+    assert not (tmp_path / "run/swap").exists() and '"reason":"asked"' in (tmp_path / "events").read_text()
+
+
+def test_agent_does_not_move_a_rule_whose_server_works_or_when_none_does(tmp_path):
+    r = _switch(tmp_path, 'cmd_server_switch main', json.dumps({"url": "https://chatgpt.com/"}))
+    assert json.loads(r.stdout)["switched"] is False and "none of its servers" in r.stdout
+    (tmp_path / "delay.main-3-out").write_text("900")
+    (tmp_path / "delay.main-1-out").write_text("100")
+    r = _switch(tmp_path, 'cmd_server_switch main', json.dumps({"url": "https://chatgpt.com/"}))
+    assert json.loads(r.stdout)["reason"] == "its server opens the site now"
+    assert not (tmp_path / "selected").exists() and not (tmp_path / "run/swap").exists()
+
+
+def test_agent_refuses(tmp_path):
+    ok = json.dumps({"url": "https://chatgpt.com/"})
+    for body, stdin, code in (("cmd_server_switch one", ok, "bad_request"), ("cmd_server_switch 'a b'", ok, "bad_request"),
+                              ("cmd_server_switch main", json.dumps({"url": "http://x.com/"}), "bad_request"),
+                              ("cmd_server_switch main", json.dumps({"url": "https://x.com/$(reboot)"}), "bad_request"),
+                              ("cmd_server_switch main", json.dumps({"url": "https://x.com/", "lease": 9}), "bad_request")):
+        r = _switch(tmp_path, body, stdin)
+        assert r.returncode == 1 and r.stderr.startswith(code), (body, stdin, r.stderr)
+    (tmp_path / "etc/pins").write_text("main\tabc\n")
+    assert _switch(tmp_path, "cmd_server_switch main", ok).stderr.startswith("pinned")
+    (tmp_path / "etc/pins").unlink()
+    # the provider's line is down: nothing is tested
+    r = _switch(tmp_path, "heal_wan() { return 1; }; cmd_server_switch main", ok)
+    assert r.stderr.startswith("wan_down") and not (tmp_path / "selected").exists()
+    (tmp_path / "applying").write_text("")
+    assert _switch(tmp_path, "cmd_server_switch main", ok).stderr.startswith("busy")
+
+
+def test_daemon_ends_a_lease_and_forgets_a_moved_selector(tmp_path):
+    (tmp_path / "delay.main-1-out").write_text("100")
+    _switch(tmp_path, 'cmd_server_switch main', json.dumps({"url": "https://chatgpt.com/", "lease": 60}))
+    assert _switch(tmp_path, 'swap_round').returncode == 0
+    assert (tmp_path / "run/swap").exists()                    # its time has not come
+    lines = (tmp_path / "run/swap").read_text().split("\t")
+    lines[2] = "1"
+    (tmp_path / "run/swap").write_text("\t".join(lines))
+    _switch(tmp_path, 'swap_round')
+    assert (tmp_path / "selected").read_text().splitlines()[-1] == "main main-urltest-out"
+    assert not (tmp_path / "run/swap").exists() and '"reason":"time"' in (tmp_path / "events").read_text()
+    # a reload put the selector back on its default: the record goes, nothing is switched
+    _switch(tmp_path, 'cmd_server_switch main', json.dumps({"url": "https://chatgpt.com/"}))
+    p = json.loads((tmp_path / "proxies.json").read_text())
+    p["proxies"]["main-out"]["now"] = "main-urltest-out"
+    (tmp_path / "proxies.json").write_text(json.dumps(p))
+    n = len((tmp_path / "selected").read_text().splitlines())
+    _switch(tmp_path, 'swap_round')
+    assert not (tmp_path / "run/swap").exists() and '"reason":"replaced"' in (tmp_path / "events").read_text()
+    assert len((tmp_path / "selected").read_text().splitlines()) == n
+
+
+def test_the_kill_switch_round_leaves_a_switched_rule_alone():
+    text = (Path(__file__).resolve().parents[1] / "router/reliability.sh").read_text()
+    assert 'case "$_sw" in *-strict-out) ;; *) ! swap_active "$_ss" || continue ;; esac' in text
+    assert "      swap_round\n" in AGENT.read_text()
+
+
+class SwitchAgent:
+    def __init__(self, answer):
+        self.answer, self.calls = answer, []
+
+    async def call(self, name, *args, payload=None, timeout=60):
+        self.calls.append((name, args, payload))
+        if name == "site-check":
+            return {d: self.answer for d in payload["domains"]}
+        if name == "server-switch":
+            return {"section": args[0], "switched": True, "from": "main-3-out", "to": "main-1-out"}
+        raise AssertionError(name)
+
+
+URLTEST = {"sections": [{"name": "main", "type": "section", "options": {
+    "connection_type": "proxy", "proxy_config_type": "urltest", "user_domains": ["chatgpt.com"]}}]}
+
+
+def _switch_hub(tmp_path, answer):
+    from test_heal import _hub
+    db, hub, rt, rid = _hub(tmp_path, URLTEST)
+    rt.agent, rt.online = SwitchAgent(answer), True
+    rt.config, rt.checked = {"config": URLTEST, "fingerprint": "fp"}, 9e18
+    rt.status = {"fingerprint": "fp", "agent": {"capabilities": ["site-check", "server-switch"]}}
+    rt.proxies = {"groups": [{"name": "main-out", "now": "main-urltest-out"}, {"name": "main-urltest-out", "now": "main-3-out"}]}
+    hub.publish = lambda m: None
+    return db, hub, rt
+
+
+def test_two_failed_site_checks_move_the_rule_once(tmp_path):
+    db, hub, rt = _switch_hub(tmp_path, {"ip": "198.18.0.1", "exit": 28, "code": 0, "seconds": 10})
+
+    async def go():
+        for _ in range(4):
+            await hub.check_sites(rt, sites.DEFAULTS)
+            await asyncio.sleep(0)              # the switch runs in the background
+    asyncio.run(go())
+    switches = [c for c in rt.agent.calls if c[0] == "server-switch"]
+    # the 2nd failed check asks; the 3rd and 4th wait for SWITCH_PAUSE
+    assert switches == [("server-switch", ("main",), {"url": "https://chatgpt.com/", "lease": sites.SWITCH_LEASE})]
+    # switched off: no move
+    (tmp_path / "off").mkdir()
+    db2, hub2, rt2 = _switch_hub(tmp_path / "off", {"ip": "198.18.0.1", "exit": 28, "code": 0, "seconds": 10})
+    asyncio.run(hub2.check_sites(rt2, dict(sites.DEFAULTS, auto_switch=False)))
+    asyncio.run(hub2.check_sites(rt2, dict(sites.DEFAULTS, auto_switch=False)))
+    assert not [c for c in rt2.agent.calls if c[0] == "server-switch"]
+
+
+def test_no_move_when_every_rule_fails_or_the_dns_is_at_fault(tmp_path):
+    two = {"sections": URLTEST["sections"] + [{"name": "yt", "type": "section", "options": {
+        "connection_type": "proxy", "proxy_config_type": "urltest", "community_lists": ["youtube"]}}]}
+    for answer in ({"ip": "198.18.0.1", "exit": 28, "code": 0, "seconds": 10},     # every rule: the line, not a server
+                   {"ip": "93.184.215.14", "exit": 0, "code": 200, "seconds": 0.1}):  # around podkop: no server helps
+        (tmp_path / answer["ip"]).mkdir()
+        db, hub, rt = _switch_hub(tmp_path / answer["ip"], answer)
+        rt.config = {"config": two, "fingerprint": "fp"}
+
+        async def go():
+            for _ in range(3):
+                await hub.check_sites(rt, sites.DEFAULTS)
+                await asyncio.sleep(0)
+        asyncio.run(go())
+        assert not [c for c in rt.agent.calls if c[0] == "server-switch"], answer
+
+
+def test_a_try_in_which_no_server_opens_the_site_waits_longer(tmp_path):
+    db, hub, rt = _switch_hub(tmp_path, {})
+
+    async def none(name, *args, payload=None, timeout=60):
+        return {"section": args[0], "switched": False, "reason": "none of its servers opens the site"}
+    rt.agent.call = none
+    import time as t
+    asyncio.run(hub.switch_server(rt, "main", "chatgpt.com", "test"))
+    assert rt.switch_after["main"] > t.time() + sites.NONE_PAUSE - 60
+
+
+def test_timeouts_of_the_current_server_in_the_log_move_the_rule(tmp_path):
+    db, hub, rt = _switch_hub(tmp_path, {})
+    line = ("[1 15.0s] connection: open connection to i.instagram.com:443 using outbound/urltest[main-urltest-out]: "
+            "outbound/vless[{tag}]: context deadline exceeded | request destination=i.instagram.com:443 outbound=main-urltest-out")
+
+    async def go(tag, n):
+        from podkop_manager import reliability
+        for _ in range(n):
+            hub._server_error(rt, reliability.log_observation(line.format(tag=tag)))
+        await asyncio.sleep(0)
+    asyncio.run(go("main-1-out", 5))                # not the server it uses now
+    asyncio.run(go("main-3-out", 4))                # one site only: that site's fault, maybe
+    assert not rt.agent.calls
+    line = line.replace("i.instagram.com", "play.google.com")
+    asyncio.run(go("main-3-out", 1))                # a 2nd destination in 5 minutes
+    assert rt.agent.calls == [("server-switch", ("main",), {"url": "https://play.google.com/", "lease": sites.SWITCH_LEASE})]
+
+
+def test_back_to_automatic_ends_a_switch(tmp_path, monkeypatch):
+    from test_web import H, FakeHub, FakeRouter, client
+
+    class A:
+        calls = []
+
+        async def call(self, name, *args, **kw):
+            self.calls.append((name, args))
+            return {}
+    with client(tmp_path, with_router=True) as c:
+        c.post("/login", data={"user": "admin", "password": "secret-pass"})
+        rt = FakeRouter()
+        rt.agent, rt.status = A(), {"switched": [{"section": "main", "server": "main-1-out"}]}
+        rt.wake = asyncio.Event()
+        monkeypatch.setattr(FakeHub, "get", lambda self, rid: rt)
+        assert c.post("/api/routers/1/pin", headers=H, json={"section": "main", "server": "auto"}).status_code == 200
+        assert c.post("/api/routers/1/pin", headers=H, json={"section": "yt", "server": "auto"}).status_code == 200
+        assert A.calls == [("server-switch", ("main", "auto")), ("pin", ("yt", "auto"))]

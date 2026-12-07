@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 
-DEFAULTS = {"enabled": True, "interval": 60, "domains": {}}
+DEFAULTS = {"enabled": True, "interval": 60, "domains": {}, "auto_switch": True}
 INTERVALS = (30, 60, 120, 300, 600)
 PER_RULE = 3          # sites a rule may be given
 AUTO = 1              # sites taken from a rule by itself: its first domain (often the site itself;
@@ -43,6 +43,15 @@ CURL = {7: "connection failed", 28: "no answer in 10 s", 35: "TLS failed", 52: "
         60: "certificate not trusted", 6: "no address from the router's DNS"}
 
 
+# switching a rule to another of its servers (agent server-switch)
+SWITCH_AFTER = 2         # site checks in a row in which none of the rule's sites opened
+ERRORS = 3               # ... or this many timeouts of its server in sing-box's log
+ERRORS_SECONDS = 300     # ... within this time
+SWITCH_LEASE = 1800      # s on the other server, then podkop's own choice again
+SWITCH_PAUSE = 300       # s between two tries for one rule
+NONE_PAUSE = 1800        # ... after a try in which none of its servers opened the site
+
+
 def is_fake(ip: str) -> bool:
     """One of podkop's addresses (198.18.0.0/15)."""
     return ip.startswith(("198.18.", "198.19."))
@@ -53,8 +62,9 @@ def settings(value: dict) -> dict:
     if not isinstance(value, dict) or set(value) - set(DEFAULTS):
         raise ValueError("unknown site check setting")
     out = dict(DEFAULTS, **value)
-    if not isinstance(out["enabled"], bool):
-        raise ValueError("enabled must be true or false")
+    for k in ("enabled", "auto_switch"):
+        if not isinstance(out[k], bool):
+            raise ValueError(f"{k} must be true or false")
     if out["interval"] not in INTERVALS or isinstance(out["interval"], bool):
         raise ValueError(f"interval must be one of {', '.join(map(str, INTERVALS))} seconds")
     doms = out["domains"]
@@ -129,7 +139,8 @@ def site_result(r: dict) -> dict:
         return {"ok": False, "text": f"the router's DNS gave its real address {ip}: it goes around podkop"}
     if r.get("exit") == 0:
         return {"ok": True, "text": f"HTTP {code}, {r.get('seconds', 0):.1f} s"}
-    return {"ok": False, "text": CURL.get(r.get("exit"), f"curl error {r.get('exit')}")}
+    # (through podkop: another server may open it)
+    return {"ok": False, "text": CURL.get(r.get("exit"), f"curl error {r.get('exit')}"), "server": True}
 
 
 def verdict(domains: list[str], answers: dict) -> dict:

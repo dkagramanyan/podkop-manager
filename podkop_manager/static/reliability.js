@@ -217,7 +217,7 @@ export async function viewReliability(main, id) {
   // way a LAN device does; a rule is green only while they answer
   const siteCard = () => {
     if (!sites) return null;
-    const d = siteDraft || (siteDraft = { enabled: sites.settings.enabled, interval: sites.settings.interval,
+    const d = siteDraft || (siteDraft = { enabled: sites.settings.enabled, interval: sites.settings.interval, autoSwitch: sites.settings.auto_switch !== false,
       text: Object.fromEntries(Object.keys(sites.rules).map((r) => [r, (sites.settings.domains[r] || []).join(" ")])) });
     const latest = (getRouter(id).sites || sites.latest || {}).rules || {};
     const save = async () => {
@@ -225,7 +225,7 @@ export async function viewReliability(main, id) {
       const domains = {};
       for (const [r, t] of Object.entries(d.text)) { const v = t.split(/[\s,]+/).filter(Boolean); if (v.length) domains[r] = v; }
       try {
-        await api("PUT", `/api/routers/${id}/site-checks`, { enabled: d.enabled, interval: d.interval, domains });
+        await api("PUT", `/api/routers/${id}/site-checks`, { enabled: d.enabled, interval: d.interval, auto_switch: d.autoSwitch, domains });
         siteDraft = null; toast("Site checks saved"); await load();
       } catch (err) { toast(err.message, true); }
       finally { siteSaving = false; if (!left) draw(); }
@@ -247,6 +247,10 @@ export async function viewReliability(main, id) {
         h("label", { class: "small", style: "display: inline-flex; align-items: center; gap: 6px" }, "every",
           h("select", { class: "input", disabled: siteSaving || !d.enabled, onchange: (e) => { d.interval = Number(e.target.value); } },
             [30, 60, 120, 300, 600].map((v) => h("option", { value: v, selected: v === d.interval }, v < 60 ? `${v} s` : `${v / 60} min`))))),
+      h("label", { class: "check" }, h("input", { type: "checkbox", checked: d.autoSwitch, disabled: siteSaving,
+        onchange: (e) => { d.autoSwitch = e.target.checked; } }),
+        h("span", { class: "col" }, h("span", {}, "Move a rule to another of its servers when its server fails"),
+          h("span", {}, "When none of a URLTest rule's sites opens in 2 checks in a row, or its server times out 3 times in 5 minutes in sing-box's log, the router tests each of the rule's servers with the site and moves the rule to the fastest one that opens it, for 30 minutes (in memory only; pinned rules are left alone). podkop's own choice comes back after that, or at once with Back to automatic on Overview."))),
       Object.keys(sites.rules).length ? table(["Rule", "Sites (empty: its first domain)", "Last check"], Object.keys(sites.rules).map((r) => [
         h("span", { class: "mono" }, r),
         h("input", { class: "input mono", value: d.text[r] || "", disabled: siteSaving, "aria-label": `Sites of ${r}`,

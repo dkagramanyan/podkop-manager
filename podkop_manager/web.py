@@ -397,7 +397,12 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
     @app.post("/api/routers/{rid}/pin", dependencies=[api])
     async def pin(rid: int, body: dict):
         rt = router_or_404(rid)
-        r = await rt.agent.call("pin", field(body, "section"), field(body, "server"))
+        sec, server = field(body, "section"), field(body, "server")
+        # switched for a while (its sites did not open): back to podkop's own choice
+        if server == "auto" and any(x.get("section") == sec for x in ((rt.status or {}).get("switched") or [])):
+            r = await rt.agent.call("server-switch", sec, "auto")
+        else:
+            r = await rt.agent.call("pin", sec, server)
         rt.wake.set()
         return r
 

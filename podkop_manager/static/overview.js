@@ -204,7 +204,8 @@ export async function viewOverview(main, id) {
               h("td", {}, h("div", { class: "col" },
                 h("span", { class: "row", style: "gap: 8px" }, h("span", { class: now.bad ? "bad-text" : "" }, now.text),
                   now.mode ? h("span", { class: "mode" }, now.mode) : null,
-                  now.mode === "pinned" ? h("button", { type: "button", class: "link-btn xs", onclick: () => unpin(sec.name) }, "Unpin") : null),
+                  now.mode === "pinned" ? h("button", { type: "button", class: "link-btn xs", onclick: () => unpin(sec.name) }, "Unpin") : null,
+                  now.mode === "switched" ? h("button", { type: "button", class: "link-btn xs", onclick: () => unpin(sec.name) }, "Back to automatic") : null),
                 ruleExit(rt, sec))));
           }),
           h("tr", {}, h("td", {}), h("td", { class: "nowrap", style: "color: var(--text-2)" }, "Everything else"),

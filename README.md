@@ -113,7 +113,11 @@ that already runs there are taken into **Keys and usage** and the rules.
   yellow when some fail, red when none answer, gray when not checked. A
   rule's site is its first domain or its community list's site; give a rule
   up to 3 sites of its own on the same card. The requests start on the
-  router, so rules limited to some devices do not see them.
+  router, so rules limited to some devices do not see them. When none of a
+  URLTest rule's sites opens twice in a row, or its server times out 3 times
+  in 5 minutes in sing-box's log, the rule moves to the fastest of its
+  servers that opens the site, for 30 minutes (RAM only; pinned rules are
+  left alone; **Back to automatic** on Overview ends it).
 - **Self-heal** (on by default, **Connection health → Self-heal**): the
   router tests the server each URLTest rule uses every 30 s; when none of the
   rule's own servers answers in two checks in a row (30–75 s) while the

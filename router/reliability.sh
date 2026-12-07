@@ -704,6 +704,8 @@ strict_enforce() {
   while IFS="$TAB" read -r _ss _sw _sd; do
     [ -n "$_ss" ] || continue
     grep -q "^$_ss$TAB" "$ETC/pins" 2>/dev/null && continue
+    # switched to another of its servers for a while (server-switch): only a closing kill switch moves it
+    case "$_sw" in *-strict-out) ;; *) ! swap_active "$_ss" || continue ;; esac
     if select_server "$_ss" "$_sw"; then
       # a section that follows another rule: its own events (the rule's come from the plan)
       if [ "$_sd" = true ]; then

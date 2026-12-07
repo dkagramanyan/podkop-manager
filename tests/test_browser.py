@@ -677,6 +677,7 @@ def test_a_rule_is_green_only_while_its_sites_answer(tmp_path):
 
     class SiteAgent(OnlineAgent):
         answer = {"ip": "198.18.0.4", "exit": 0, "code": 200, "seconds": 0.3}
+        switched = [{"section": "main", "server": "main-1-out", "until": 4102444800, "from": "main-3-out", "site": "a.com"}]
 
         async def call(self, name, *args, payload=None, **kwargs):
             if name == "status":
@@ -684,9 +685,13 @@ def test_a_rule_is_green_only_while_its_sites_answer(tmp_path):
                 st["agent"]["capabilities"] = st["agent"]["capabilities"] + ["site-check"]
                 st["podkop"]["running"], st["protected"], st["safe_mode"] = True, [], {"on": False}
                 st["proxies"] = {"groups": [{"name": "main-out", "now": "main-1-out", "all": ["main-1-out"]}]}
+                st["switched"] = self.switched
                 return st
             if name == "site-check":
                 return {d: self.answer for d in payload["domains"]}
+            if name == "server-switch":
+                self.switched = []
+                return {"section": args[0], "switched": True, "to": "auto"}
             return await super().call(name, *args, payload=payload, **kwargs)
 
     agent = SiteAgent()
@@ -715,6 +720,13 @@ def test_a_rule_is_green_only_while_its_sites_answer(tmp_path):
             page.fill("#pw", "secret-pass")
             page.click("button[type=submit]")
             page.wait_for_selector("#side a")
+            page.goto(f"{base}/#/r/1/rules")
+            page.wait_for_selector(".dot.ok[title^='working: a.com; switched from main-3-out to main-1-out until']", timeout=30000)
+            # Overview: the rule is on another server for a while; back to automatic in one click
+            page.goto(f"{base}/#/r/1")
+            page.wait_for_selector(".mode:has-text('switched')")
+            page.click("button:has-text('Back to automatic')")
+            page.wait_for_selector("text=main: back to automatic")
             page.goto(f"{base}/#/r/1/rules")
             page.wait_for_selector(".dot.ok[title='working: a.com']", timeout=30000)
             # the site stops answering: red at the next check (Save wakes it at once)
