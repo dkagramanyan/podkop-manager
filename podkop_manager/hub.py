@@ -20,7 +20,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import backup, configs, notify, podkop, usage, reliability
+from . import backup, configs, notify, podkop, usage, reliability, sites
 from .agent import AGENT_FILES, Agent, AgentError, check_forward, connection_support, require_connection_support
 from .db import DB
 
@@ -148,13 +148,16 @@ class RouterRuntime:
         self.probe_cache: tuple | None = None       # (time, the router's probe-status)
         self.scheduled: list = []                   # changes waiting for their time: {id, due, note, changes}
         self.undone: dict | None = None             # the last change from the web that did not stay: {version, state, message, t}
+        self.sites: dict = {}                       # the last site check: {t, interval, rules: {rule: verdict}} or {error, t}
+        self.site_wake = asyncio.Event()            # its settings changed: check now
 
     def snapshot(self) -> dict:
         return {"id": self.id, "name": self.row["name"], "host": self.row["host"], "port": self.row["port"],
                 "online": self.online, "error": self.error, "checked": self.checked, "down_since": self.down_since,
                 "status": self.status, "proxies": self.proxies, "names": self.names,
                 "draft": self.draft, "alert": self.alert, "usage": self.usage, "exits": self.exits,
-                "connection_check": self.connection_check, "scheduled": self.scheduled, "undone": self.undone}
+                "connection_check": self.connection_check, "scheduled": self.scheduled, "undone": self.undone,
+                "sites": self.sites}
 
 
 class Hub:
@@ -223,7 +226,8 @@ class Hub:
         except ValueError as e:      # odd old probe options: leave the rules as they are
             log.warning("router %s: old probe settings not converted: %s", rt.id, e)
         rt.tasks = [asyncio.create_task(self._poll_loop(rt)), asyncio.create_task(self._watch_loop(rt)),
-                    asyncio.create_task(self._usage_loop(rt)), asyncio.create_task(self._connection_loop(rt))]
+                    asyncio.create_task(self._usage_loop(rt)), asyncio.create_task(self._connection_loop(rt)),
+                    asyncio.create_task(self._site_loop(rt))]
         return rt
 
     async def _stop_router(self, rid: int) -> None:
@@ -534,6 +538,42 @@ class Hub:
             except Exception:
                 log.exception("connection checks for router %s", rt.id)
             await asyncio.sleep(interval)
+
+    async def _site_loop(self, rt: RouterRuntime) -> None:
+        """Every N seconds (Connection health → Protection and settings) the
+        router opens a few sites of each proxy and VPN rule; its rules are
+        green on the pages only while they answer."""
+        while True:
+            opts = self.db.get_setting(f"site_checks:{rt.id}", sites.DEFAULTS)
+            try:
+                if not opts["enabled"]:
+                    rt.sites = {"off": True}
+                elif rt.online and rt.status:
+                    await self.check_sites(rt, opts)
+            except AgentError as e:
+                if e.code != "busy":        # an apply: the last result stays until the next round
+                    rt.sites = {**rt.sites, "error": e.message, "error_t": time.time()}
+                    self.publish({"type": "router", "router": rt.snapshot()})
+            except Exception:
+                log.exception("site checks for router %s", rt.id)
+            rt.site_wake.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                # (no result yet, e.g. the router's status not read: soon again)
+                await asyncio.wait_for(rt.site_wake.wait(), opts["interval"] if rt.sites.get("t") else min(15, opts["interval"]))
+
+    async def check_sites(self, rt: RouterRuntime, opts: dict) -> None:
+        if "site-check" not in ((rt.status.get("agent") or {}).get("capabilities") or []):
+            rt.sites = {"unsupported": True}
+            return
+        cfg = self.cached_config(rt) or await self.config(rt.id)
+        chosen = sites.picks(cfg["config"], opts.get("domains") or {})
+        domains = list(dict.fromkeys(d for p in chosen.values() for d in p["domains"]))
+        answers = {}
+        for i in range(0, len(domains), sites.MAX_DOMAINS):      # (the agent takes 64 at a time)
+            answers.update(await rt.agent.call("site-check", payload={"domains": domains[i:i + sites.MAX_DOMAINS]}, timeout=180))
+        rt.sites = {"t": time.time(), "interval": opts["interval"],
+                    "rules": {rule: dict(sites.verdict(p["domains"], answers), auto=p["auto"]) for rule, p in chosen.items()}}
+        self.publish({"type": "router", "router": rt.snapshot()})
 
     async def check_connections(self, rid: int) -> dict:
         rt = self.get(rid)

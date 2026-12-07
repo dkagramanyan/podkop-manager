@@ -3,6 +3,35 @@
 Versions are podkop-probe's (`probe.sh`); a release also carries
 podkop-agent and podkop-manager.
 
+## 1.66.0 — 2026-12-07
+
+Site checks (agent 0.35.0, manager 0.53.0). Update the manager, then
+**Update agent** on each router.
+
+- **A rule is green only while its sites open.** Every minute (30 s to
+  10 min, Connection health → Protection and settings → Site checks) the
+  router opens each proxy and VPN rule's sites the way a device on the LAN
+  does: it asks the router's DNS, then makes an HTTPS request through podkop.
+  Green: every site answered (any HTTP answer, a 403 too); yellow: some did
+  not; red: none did; gray: not checked (no site, an old agent, or no recent
+  result). Before, a rule was green whenever its servers answered, even when
+  the rule's sites did not open.
+- A site the router's DNS answers with its real address (not podkop's
+  198.18.x.x) goes around podkop and counts as failing, unless the address
+  is in podkop's subnet lists (a rule by subnet takes it).
+- A rule's site is its first domain that no earlier rule lists among its own
+  domains (earlier rules' community lists are not compared), or its
+  community list's site (youtube, meta, twitter, discord, telegram, tiktok,
+  google_ai, google_play, hdrezka, roblox, cloudflare). A rule can be given
+  up to 3 sites of its own on the same card; a rule with neither (e.g. only
+  subnets or many-service lists) stays gray until it is given one.
+- A failed site is tried once more before it counts. Nothing is written
+  outside the router's RAM; while a change is being applied no check runs.
+  On openwrt-reserv, 29 sites of 30 rules take 6–17 s (a rule whose
+  sites time out takes the longest).
+- Limit: the requests start on the router, so rules limited to some
+  devices (a VPN rule for one computer, say) do not see them.
+
 ## 1.65.0 — 2026-11-28
 
 Faster (agent 0.34.0, manager 0.52.0). Update the manager, then **Update

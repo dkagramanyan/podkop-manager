@@ -86,7 +86,7 @@ export async function viewOverview(main, id) {
     if (!rt.online || !cfg || !rt.status) return null;
     const pk = rt.status.podkop || {};
     if (!pk.running) return null;          // the status strip and its banners say why
-    const rules = rulesOf(cfg).map((s) => [s, ruleHealth(rt, s)]).filter(([, x]) => x.cls);
+    const rules = rulesOf(cfg).map((s) => [s, ruleHealth(rt, s)]).filter(([, x]) => x.cls && x.cls !== "gray");   // gray: not checked
     const bad = rules.filter(([, x]) => x.cls !== "ok");
     if (!rules.length) return null;
     const worst = bad.some(([, x]) => x.cls === "bad") ? "bad" : bad.length ? "warn" : "ok";

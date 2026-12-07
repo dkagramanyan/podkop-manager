@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, backup, configs, podkop, reliability, notify, report, usage
+from . import __version__, backup, configs, podkop, reliability, notify, report, sites, usage
 from .agent import (AgentError, connection_support, forward_line, install_command, pair,
                     parse_pairing, release_tag, require_connection_support, upgrade_command)
 from .db import DB
@@ -599,6 +599,30 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
             for s in health.values():
                 s.update(quarantined=False, failures=0, successes=0)
             db.set_setting(f"server_health:{rid}", health)
+        return opts
+
+    @app.get("/api/routers/{rid}/site-checks", dependencies=[api])
+    async def site_checks(rid: int):
+        """The site checks' settings, each proxy and VPN rule's sites and the last result."""
+        rt = router_or_404(rid)
+        opts = db.get_setting(f"site_checks:{rid}", sites.DEFAULTS)
+        cfg = hub.cached_config(rt) or await hub.config(rid)
+        return {"settings": opts, "rules": sites.picks(cfg["config"], opts["domains"]),
+                "auto": sites.picks(cfg["config"], {}), "latest": rt.sites,
+                "supported": "site-check" in (((rt.status or {}).get("agent") or {}).get("capabilities") or [])}
+
+    @app.put("/api/routers/{rid}/site-checks", dependencies=[api])
+    async def site_checks_set(rid: int, body: dict):
+        rt = router_or_404(rid)
+        try:
+            opts = sites.settings(body)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        db.set_setting(f"site_checks:{rid}", opts)
+        if not opts["enabled"]:
+            rt.sites = {"off": True}
+            hub.publish({"type": "router", "router": rt.snapshot()})
+        rt.site_wake.set()
         return opts
 
     @app.get("/api/routers/{rid}/heal", dependencies=[api])

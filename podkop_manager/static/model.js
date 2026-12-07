@@ -1,7 +1,7 @@
 // model.js: part of podkop-manager's web interface (see app.js)
 
 import { S } from "./state.js";
-import { asList, h, isLink, longWhen, plural } from "./ui.js";
+import { ago, asList, h, isLink, longWhen, plural } from "./ui.js";
 import { countryName } from "./usage.js";
 
 // --- podkop's settings: rules, diffs, labels -----------------------------------------------
@@ -125,7 +125,15 @@ export function ruleHealth(rt, sec) {
   const down = ((st.watched || []).filter((x) => x.section === sec.name && x.state === "down"));
   if (down.length) return { cls: "warn", text: `watched server ${down.map((x) => x.name).join(", ")} does not answer` };
   if (o.connection_type === "proxy" && !g) return { cls: "", text: "" };
-  return { cls: "ok", text: "working" };
+  // green only while the rule's sites answer through podkop (site checks)
+  const sc = rt.sites || {};
+  if (sc.off) return { cls: "ok", text: "working (site checks off)" };
+  if (sc.unsupported) return { cls: "gray", text: "not checked: site checks need podkop-agent 0.35.0 (Update agent)" };
+  const r = (sc.rules || {})[sec.name];
+  if (!sc.t || !r) return { cls: "gray", text: sc.error ? `site check failed: ${sc.error}` : "sites not checked yet" };
+  if (Date.now() / 1000 - sc.t > 3 * (sc.interval || 60) + 60) return { cls: "gray", text: `sites last checked ${ago(sc.t)}${sc.error ? `: ${sc.error}` : ""}` };
+  if (r.state === "none") return { cls: "gray", text: r.text };
+  return { cls: r.state, text: r.text };
 }
 
 // where a rule's traffic leaves to the internet: "DE, Germany · 203.0.113.5"

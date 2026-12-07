@@ -669,3 +669,71 @@ def test_a_switch_turned_on_and_off_again_is_no_change(tmp_path):
     finally:
         srv.should_exit = True
         t.join(timeout=10)
+
+
+def test_a_rule_is_green_only_while_its_sites_answer(tmp_path):
+    # 1.66.0: the router opens each rule's sites the way a LAN device does; the dot follows them
+    from playwright.sync_api import sync_playwright
+
+    class SiteAgent(OnlineAgent):
+        answer = {"ip": "198.18.0.4", "exit": 0, "code": 200, "seconds": 0.3}
+
+        async def call(self, name, *args, payload=None, **kwargs):
+            if name == "status":
+                st = await super().call(name)
+                st["agent"]["capabilities"] = st["agent"]["capabilities"] + ["site-check"]
+                st["podkop"]["running"], st["protected"], st["safe_mode"] = True, [], {"on": False}
+                st["proxies"] = {"groups": [{"name": "main-out", "now": "main-1-out", "all": ["main-1-out"]}]}
+                return st
+            if name == "site-check":
+                return {d: self.answer for d in payload["domains"]}
+            return await super().call(name, *args, payload=payload, **kwargs)
+
+    agent = SiteAgent()
+
+    class SiteHub(Hub):
+        def _start_router(self, row):
+            rt = super()._start_router(row)
+            rt.agent = agent
+            return rt
+
+    db = DB(tmp_path / "m.db")
+    db.add_router("home", "192.0.2.1", 22, "ssh-ed25519 AAAA host")
+    hub = SiteHub(db, tmp_path / "id_ed25519", ROOT)
+    srv, t, base = _serve(hub, db)
+    try:
+        with sync_playwright() as p:
+            try:
+                browser = p.chromium.launch()
+            except Exception as e:  # noqa: BLE001
+                pytest.skip(f"no Chromium for Playwright: {str(e).splitlines()[0]}")
+            page = browser.new_page(viewport={"width": 1400, "height": 1200})
+            errors = []
+            page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+            page.goto(f"{base}/login")
+            page.fill("#user", "admin")
+            page.fill("#pw", "secret-pass")
+            page.click("button[type=submit]")
+            page.wait_for_selector("#side a")
+            page.goto(f"{base}/#/r/1/rules")
+            page.wait_for_selector(".dot.ok[title='working: a.com']", timeout=30000)
+            # the site stops answering: red at the next check (Save wakes it at once)
+            agent.answer = {"ip": "198.18.0.4", "exit": 28, "code": 0, "seconds": 10}
+            page.goto(f"{base}/#/r/1/reliability")
+            page.click("text=Protection and settings")
+            card = page.locator("section[aria-label='Site checks']")
+            card.wait_for()
+            assert card.locator("input[aria-label='Sites of main']").get_attribute("placeholder") == "a.com"
+            card.locator("input[aria-label='Sites of main']").fill("www.a.com")
+            card.locator("button:has-text('Save')").click()
+            page.wait_for_selector("text=Site checks saved")
+            card.screenshot(path=str(tmp_path / "card.png"))
+            assert db.get_setting("site_checks:1")["domains"] == {"main": ["www.a.com"]}
+            page.goto(f"{base}/#/r/1/rules")
+            page.wait_for_selector(".dot.bad[title='www.a.com: no answer in 10 s']", timeout=30000)
+            page.screenshot(path=str(tmp_path / "rules.png"))
+            assert errors == [], errors
+            browser.close()
+    finally:
+        srv.should_exit = True
+        t.join(timeout=10)

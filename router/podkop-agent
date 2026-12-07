@@ -12,7 +12,7 @@
 # $SSH_ORIGINAL_COMMAND, requests come as JSON on stdin, answers go as JSON to
 # stdout: {"v":1,"ok":true,"data":...} or {"v":1,"ok":false,"error":{...}}.
 
-AGENT_VERSION="0.34.0"
+AGENT_VERSION="0.35.0"
 PROTO=1
 ETC=/etc/podkop-agent
 RUN=/tmp/podkop-agent
@@ -36,9 +36,9 @@ reply() { printf '{"v":%s,"ok":true,"data":%s}\n' "$PROTO" "${1:-null}"; exit 0;
 
 capabilities() {
   if command -v cmd_diagnostics >/dev/null 2>&1 && command -v cmd_eligibility >/dev/null 2>&1; then
-    if command -v heal_check >/dev/null 2>&1; then printf '["diagnostics","eligibility","heal","strict","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch"]'
-    else printf '["diagnostics","eligibility","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch"]'; fi
-  else printf '["resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch"]'; fi
+    if command -v heal_check >/dev/null 2>&1; then printf '["diagnostics","eligibility","heal","strict","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check"]'
+    else printf '["diagnostics","eligibility","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check"]'; fi
+  else printf '["resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check"]'; fi
 }
 
 # fail <code> <message> [details json]
@@ -2367,6 +2367,53 @@ cmd_resolve() {
     done | jq -Rsc 'split("\n") | map(select(. != "") | split("\t") | {key: .[0], value: .[1]}) | from_entries')"
 }
 
+# site_try <domain>: one request the way a LAN device makes it: the router's
+# DNS (dnsmasq, which asks podkop) and then HTTPS to the address it gave,
+# through podkop's routing (its addresses 198.18.0.0/15 are taken by podkop
+# for the router's own traffic too) -> "<ip>\t<curl exit>\t<http code>\t<seconds>\t<subnet>";
+# subnet 1: a real address in podkop_subnets (a rule by subnet), which podkop takes too
+site_try() {
+  _si=$(nslookup -timeout=3 "$1" 127.0.0.1 2>/dev/null | awk '/^Name:/ { n = 1; next } n && /^Address/ { sub(/^Address[^:]*: */, ""); sub(/ .*/, ""); if ($0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { print; exit } }')
+  [ -n "$_si" ] || { printf '\t6\t0\t0\t0\n'; return; }
+  # HEAD: any answer of the site is enough, and nothing big is downloaded
+  _sr=$(curl --noproxy '*' -sI -o /dev/null --connect-timeout 5 --max-time 10 --resolve "$1:443:$_si" \
+    -w '%{http_code}\t%{time_total}' "https://$1/" 2>/dev/null); _sc=$?
+  [ -n "$_sr" ] || _sr="0${TAB}0"
+  _sn=0
+  case "$_si" in 198.18.*|198.19.*) ;; *) ! nft get element inet PodkopTable podkop_subnets "{ $_si }" >/dev/null 2>&1 || _sn=1 ;; esac
+  printf '%s\t%s\t%s\t%s\n' "$_si" "$_sc" "$_sr" "$_sn"
+}
+
+# site-check: stdin {"domains": [names]} -> {name: {ip, exit, code, seconds, subnet}},
+# four at a time; a failed name is tried once more (one lost request is not a
+# broken site). Nothing is written outside RAM.
+cmd_site_check() {
+  _rq=$(head -c 16384)
+  printf '%s' "$_rq" | jq -e '.domains | type == "array" and length <= 64 and all(type == "string")' >/dev/null 2>&1 ||
+    fail bad_request 'expected {"domains": [...]}, up to 64'
+  # podkop restarting: every request would fail, which says nothing about the sites
+  flock -n "$RUN/apply.lock" true || fail busy "configuration is being applied"
+  _d=$(mktemp -d "$RUN/sites.XXXXXX") || fail error "cannot create check directory"
+  printf '%s' "$_rq" | jq -r '.domains | unique | .[]' | {
+    _n=0
+    while IFS= read -r _h; do
+      case "$_h" in ""|.*|-*|*..*|*[!A-Za-z0-9.-]*) continue ;; esac
+      (
+        _o=$(site_try "$_h")
+        [ "$(printf '%s' "$_o" | cut -f 2)" = 0 ] || { sleep 1; _o=$(site_try "$_h"); }
+        printf '%s\t%s\n' "$_h" "$_o" > "$_d/$_h"
+      ) &
+      _n=$((_n + 1)); [ $((_n % 4)) = 0 ] && wait
+    done
+    wait
+  }
+  _r=$(cat "$_d"/* 2>/dev/null | jq -Rsc 'split("\n") | map(select(. != "") | split("\t")
+    | {key: .[0], value: {ip: .[1], exit: (.[2] | tonumber? // 0), code: (.[3] | tonumber? // 0),
+                          seconds: (.[4] | tonumber? // 0), subnet: (.[5] == "1")}}) | from_entries')
+  rm -rf "$_d"
+  reply "$_r"
+}
+
 # devices: what is on the LAN, for the Devices page: DHCP leases, the fixed
 # leases of /etc/config/dhcp and the neighbours seen on podkop's source
 # interfaces (a device with an address of its own has no lease).
@@ -2528,6 +2575,7 @@ case "$_cmd" in
   heal-links)    command -v cmd_heal_links >/dev/null || fail unsupported "reinstall agent for self-heal"; cmd_heal_links ;;
   strict)        command -v cmd_strict >/dev/null || fail unsupported "reinstall agent for strict rules"; cmd_strict ;;
   resolve)       cmd_resolve ;;
+  site-check)    cmd_site_check ;;
   devices)       cmd_devices ;;
   route)         cmd_route ;;
   sections)      cmd_sections ;;
@@ -2576,7 +2624,7 @@ case "$_cmd" in
       _run-upgrade) run_upgrade "$1" ;;
     esac ;;
   help|-h|--help)
-    echo "podkop-agent $AGENT_VERSION: status config-get validate apply job pin proxies exit-ip exit-ips delays logs watch service probe-start probe-status probe-config probe-cron sub-info probe-nodes traffic sections diagnostics eligibility heal heal-off heal-links strict protect safe-mode resolve ipv6 vpn upgrade uninstall version" ;;
+    echo "podkop-agent $AGENT_VERSION: status config-get validate apply job pin proxies exit-ip exit-ips delays logs watch service probe-start probe-status probe-config probe-cron sub-info probe-nodes traffic sections diagnostics eligibility heal heal-off heal-links strict protect safe-mode resolve site-check ipv6 vpn upgrade uninstall version" ;;
   *) fail bad_request "unknown command $_cmd" ;;
 esac
 # end of podkop-agent
