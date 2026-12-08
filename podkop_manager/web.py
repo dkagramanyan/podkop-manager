@@ -426,7 +426,9 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
     def stored_logs(rid: int, q: str, limit: int, source: str, level: str, since: float | None, until: float | None):
         router_or_404(rid)
         split = lambda v: [x for x in v.split(",") if x]  # noqa: E731
-        return db.logs(rid, q, limit, split(source), split(level), since=since, until=until)
+        # a start without an end: the lines from that time on, not the newest ones
+        return db.logs(rid, q, limit, split(source), split(level), since=since, until=until,
+                       first=since is not None and until is None)
 
     @app.get("/api/routers/{rid}/logs", dependencies=[api])
     async def logs(rid: int, q: str = "", limit: int = 500, source: str = "", level: str = "",

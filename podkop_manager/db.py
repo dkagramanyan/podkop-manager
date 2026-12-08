@@ -266,7 +266,9 @@ class DB:
             "SELECT rule, count(*) AS n FROM switches WHERE router_id = ? AND t >= ? GROUP BY rule", rid, since)}
 
     def logs(self, rid: int, q: str = "", limit: int = 500, sources: list[str] | None = None,
-             levels: list[str] | None = None, since: float | None = None, until: float | None = None) -> list[dict]:
+             levels: list[str] | None = None, since: float | None = None, until: float | None = None,
+             first: bool = False) -> list[dict]:
+        """Oldest first: the newest `limit` lines, or with first the oldest (from since on)."""
         sql, args = "SELECT * FROM logs WHERE router_id = ?", [rid]
         if since is not None:
             sql += " AND t >= ?"
@@ -281,6 +283,8 @@ class DB:
             if values:
                 sql += f" AND {col} IN ({', '.join('?' * len(values))})"
                 args += values
+        if first:
+            return self.q(sql + " ORDER BY id LIMIT ?", *args, limit)
         rows = self.q(sql + " ORDER BY id DESC LIMIT ?", *args, limit)
         return rows[::-1]
 

@@ -55,6 +55,40 @@ def test_a_move_of_a_held_rule_is_held_and_skips_bad_servers(tmp_path):
     assert r.stderr.startswith("bad_request")
 
 
+def test_daemon_moves_a_held_rule_whose_server_fails_podkops_test(tmp_path):
+    _switch(tmp_path, "cmd_server_switch main hold", json.dumps({"url": "https://chatgpt.com/"}))
+    p = json.loads((tmp_path / "proxies.json").read_text())
+    p["proxies"]["main-urltest-out"]["now"] = "main-1-out"          # URLTest moved on; the rule stays
+    p["proxies"]["main-3-out"] = {"history": [{"delay": 80}]}
+    p["proxies"]["main-1-out"] = {"history": [{"delay": 60}]}
+    (tmp_path / "proxies.json").write_text(json.dumps(p))
+    _switch(tmp_path, "swap_round")
+    assert (tmp_path / "selected").read_text().splitlines() == ["main main-3-out"]     # its server works: kept
+    p["proxies"]["main-3-out"] = {"history": [{"delay": 80}, {"delay": 0}]}          # now it fails the test
+    (tmp_path / "proxies.json").write_text(json.dumps(p))
+    _switch(tmp_path, "swap_round")
+    assert (tmp_path / "selected").read_text().splitlines()[-1] == "main main-1-out"
+    assert (tmp_path / "run/swap").read_text() == "main\tmain-1-out\t0\tmain-3-out\tchatgpt.com\n"
+    ev = (tmp_path / "events").read_text()
+    assert '"reason":"test"' in ev and '"held":true' in ev and '"to":"main-1-out"' in ev
+    # URLTest has nothing that answers either: it stays
+    p = json.loads((tmp_path / "proxies.json").read_text())
+    p["proxies"]["main-urltest-out"]["now"] = "main-2-out"
+    p["proxies"]["main-1-out"] = {"history": [{"delay": 0}]}
+    p["proxies"]["main-2-out"] = {"history": [{"delay": 0}]}
+    (tmp_path / "proxies.json").write_text(json.dumps(p))
+    _switch(tmp_path, "swap_round")
+    assert (tmp_path / "selected").read_text().splitlines()[-1] == "main main-1-out"
+
+
+def test_no_jq_regex_in_server_switch():
+    """OpenWrt's jq is built without regex (test, match, sub...): they fail there."""
+    from test_sites import _switch_code
+    code = _switch_code()
+    for f in ("test(", "match(", "capture(", "sub(", "splits("):
+        assert f not in code, f
+
+
 def test_agent_lists_server_hold():
     from test_sites import AGENT
     text = AGENT.read_text()
@@ -124,6 +158,31 @@ def test_a_held_rule_moves_with_no_end_time_and_never_to_a_bad_server(tmp_path):
     rt.switch_after.clear()
     asyncio.run(hub.switch_server(rt, "main", "chatgpt.com", "test"))
     assert rt.agent.calls[-1][2] == {"url": "https://chatgpt.com/", "lease": sites.SWITCH_LEASE}
+
+
+def test_a_held_rule_moves_even_with_automatic_moves_off(tmp_path):
+    db, hub, rt = _hold_hub(tmp_path)
+    rt.agent = SwitchAgentAll = type("A", (), {})()
+    calls = []
+
+    async def call(name, *args, payload=None, timeout=60):
+        calls.append((name, args))
+        if name == "site-check":
+            return {d: {"ip": "198.18.0.1", "exit": 28, "code": 0, "seconds": 10} for d in payload["domains"]}
+        return {"section": args[0], "switched": True, "to": "main-2-out"}
+    SwitchAgentAll.call = call
+    opts = dict(sites.DEFAULTS, auto_switch=False)
+
+    async def go():
+        for _ in range(2):
+            await hub.check_sites(rt, opts)
+            await asyncio.sleep(0)
+    asyncio.run(go())
+    assert not [c for c in calls if c[0] == "server-switch"]
+    db.set_setting(f"hold:{rt.id}", ["main"])
+    rt.site_fails.clear()
+    asyncio.run(go())
+    assert [c for c in calls if c[0] == "server-switch"] == [("server-switch", ("main",))]
 
 
 # --- manager: bad servers --------------------------------------------------------------------
@@ -239,5 +298,7 @@ def test_web_hold_switches_bad_servers_and_log_ranges(tmp_path, monkeypatch):
             c.db.x("INSERT INTO logs (router_id, t, line, source, level) VALUES (1, ?, ?, 'agent', 'info')", t, f"line {i}")
         rows = c.get("/api/routers/1/logs", headers=H, params={"since": 150, "until": 250}).json()
         assert [r["line"] for r in rows] == ["line 1"]
-        r = c.get("/api/routers/1/logs.txt", headers=H, params={"since": 150})
+        rows = c.get("/api/routers/1/logs", headers=H, params={"since": 150, "limit": 1}).json()
+        assert [r["line"] for r in rows] == ["line 1"]          # from that time on, not the newest
+        r = c.get("/api/routers/1/logs.txt", params={"since": 150})            # a plain link: no header
         assert r.text.count("\n") == 2 and "line 2" in r.text and "attachment" in r.headers["content-disposition"]

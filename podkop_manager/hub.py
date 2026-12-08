@@ -591,11 +591,12 @@ class Hub:
         # did (or it is the only rule checked): another of its servers. (A DNS answer that
         # goes around podkop is not a server's fault.)
         rules = rt.sites["rules"]
+        held = set(self.hold_list(rt.id))      # a held rule moves only this way: whatever auto_switch says
         for rule, v in rules.items():
             failed = v["state"] == "bad" and all(x.get("server") for x in v["sites"].values())
             rt.site_fails[rule] = rt.site_fails.get(rule, 0) + 1 if failed else 0
             others = [x["state"] for r, x in rules.items() if r != rule and x["state"] != "none"]
-            if (rt.site_fails[rule] >= sites.SWITCH_AFTER and opts.get("auto_switch", True)
+            if (rt.site_fails[rule] >= sites.SWITCH_AFTER and (opts.get("auto_switch", True) or rule in held)
                     and (not others or "ok" in others)):
                 self._background(rt, self.switch_server(rt, rule, next(iter(v["sites"])), "its sites did not open"))
 
@@ -623,7 +624,8 @@ class Hub:
             self.bad_burst(rt, tag, now)
         cfg = (rt.config or {}).get("config") or {}
         rule = next((r for r, t in reliability.selections(cfg, rt.proxies).items() if t == tag), None)
-        if not rule or not self.db.get_setting(f"site_checks:{rt.id}", sites.DEFAULTS).get("auto_switch", True):
+        if not rule or not (self.db.get_setting(f"site_checks:{rt.id}", sites.DEFAULTS).get("auto_switch", True)
+                            or rule in self.hold_list(rt.id)):
             return
         # the rule's own site, else the site that failed last (a name, not an address)
         names = [h for _, h in reversed(seen) if sites.NAME.fullmatch(h.lower())]

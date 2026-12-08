@@ -107,10 +107,11 @@ export function ruleNow(rt, sec, devices) {
   const tag = g.now === `${sec.name}-urltest-out` && ut ? ut.now : g.now;
   const server = (rt.proxies.servers || []).find((x) => x.name === tag);
   const pinned = ((rt.status && rt.status.pins) || []).some((p) => p.section === sec.name);
-  const switched = ((rt.status && rt.status.switched) || []).some((p) => p.section === sec.name && p.server === tag);
+  const sw = ((rt.status && rt.status.switched) || []).find((p) => p.section === sec.name && p.server === tag);
   const name = (rt.names || {})[tag] || tag;
+  // kept: held on its server while it works (1.67); switched: moved for a while
   return { text: server && server.delay ? `${name}, ${server.delay} ms` : name,
-    mode: pinned ? "pinned" : switched ? "switched" : o.proxy_config_type === "urltest" ? "auto" : "" };
+    mode: pinned ? "pinned" : sw ? (sw.hold ? "kept" : "switched") : o.proxy_config_type === "urltest" ? "auto" : "" };
 }
 
 // is the rule working now, in one word and one reason: {cls: ok|warn|bad|"", text}
@@ -136,7 +137,9 @@ export function ruleHealth(rt, sec) {
   if (r.state === "none") return { cls: "gray", text: r.text };
   // switched to another of its servers for a while (its own did not open its sites)
   const sw = ((st.switched) || []).find((x) => x.section === sec.name);
-  const note = sw ? `; switched from ${(rt.names || {})[sw.from] || sw.from} to ${(rt.names || {})[sw.server] || sw.server} until ${new Date(sw.until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
+  const nm = (t) => (rt.names || {})[t] || t;
+  const note = !sw ? "" : sw.hold ? (sw.from && sw.from !== sw.server ? `; moved from ${nm(sw.from)}, kept on ${nm(sw.server)}` : "")
+    : `; switched from ${nm(sw.from)} to ${nm(sw.server)} until ${new Date(sw.until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
   return { cls: r.state, text: r.text + note };
 }
 
@@ -195,7 +198,7 @@ export const EVENT_TEXT = {
   settings_failed: (d) => `From the applied config: ${(d.done || []).join("; ") || "nothing"} set; not: ${(d.failed || []).join("; ")}`,
   server_down: (d) => `${d.section}: watched server ${d.name || d.server} does not answer (3 tests in a row)`,
   server_up: (d) => `${d.section}: watched server ${d.name} answers again${d.down_for ? ` after ${Math.round(d.down_for / 60)} min` : ""}`,
-  server_switched: (d) => `${d.section}: ${d.from_name || d.from} did not open ${d.site}; switched to ${d.to_name || d.to}${d.held ? ", held there" : ` for ${Math.round((d.lease || 1800) / 60)} min`}`,
+  server_switched: (d) => `${d.section}: ${d.from_name || d.from} ${d.reason === "test" ? "failed podkop's test" : `did not open ${d.site}`}; switched to ${d.to_name || d.to}${d.held ? ", held there" : ` for ${Math.round((d.lease || 1800) / 60)} min`}`,
   server_bad: (d) => `${d.rule}: ${d.server} failed real connections twice in a day; kept out of the nightly pick and of moves for 7 days`,
   server_switch_ended: (d) => `${d.section}: back to automatic choice${d.reason === "time" ? "" : d.reason === "asked" ? " (asked)" : " (its servers were reloaded)"}`,
   watched: (d) => (d.servers ? `${plural(d.servers, "server")} watched` : "No server watched"),

@@ -1613,7 +1613,9 @@ zapret_leftovers() {
 # starts the selectors anew and ends it too. Pinned rules are left alone.
 # A rule held on its server (server-switch <s> hold, or a lease of 0) has no
 # end time: it stays on that server until the manager moves it (its sites
-# fail) or a reload starts its selector anew (the manager then holds again).
+# fail), its server fails podkop's own test (the daemon moves it to URLTest's
+# choice, held there), or a reload starts its selector anew (the manager then
+# holds again).
 # $RUN/swap: <section>\t<server>\t<until, 0: held>\t<from>\t<site>, one per line
 
 SWAP_TIMEOUT=5000    # ms for a server to open the site
@@ -1641,6 +1643,21 @@ swap_round() {
       swap_drop "$_xs" replaced
     elif [ "${_xu:-0}" != 0 ] && [ "$_xn" -ge "$_xu" ] && select_server "$_xs" "$_xs-urltest-out"; then
       swap_drop "$_xs" time
+    elif [ "${_xu:-0}" = 0 ]; then
+      # held, and its server failed podkop's own test while URLTest has one that
+      # answers: held there at once (the manager's site checks take minutes)
+      _xh=$(printf '%s' "$_xp" | jq -r --arg s "$_xs" --arg t "$_xt" '
+        def d($x): ((.proxies[$x].history // []) | last | (.delay // 0));
+        def tested($x): ((.proxies[$x].history // []) | length) > 0;
+        (.proxies["\($s)-urltest-out"].now // "") as $n
+        | if tested($t) and d($t) == 0 and $n != "" and $n != $t and d($n) > 0 then $n else "" end')
+      if [ -n "$_xh" ] && select_server "$_xs" "$_xh"; then
+        ( flock 6; { awk -F "$TAB" -v s="$_xs" '$1 != s' "$RUN/swap" 2>/dev/null
+                     printf '%s\t%s\t0\t%s\t%s\n' "$_xs" "$_xh" "$_xt" "$_xw"; } > "$RUN/swap.t"
+          mv "$RUN/swap.t" "$RUN/swap" ) 6> "$RUN/swap.lock"
+        event server_switched "$(jq -nc --arg s "$_xs" --arg f "$_xt" --arg t "$_xh" \
+          '{section: $s, from: $f, to: $t, lease: 0, held: true, reason: "test"}')"
+      fi
     fi
   done < "$RUN/swap.r"
   rm -f "$RUN/swap.r"
@@ -1679,8 +1696,9 @@ cmd_server_switch() {
   _u=$(printf '%s' "$_rq" | jq -r '.url // ""' 2>/dev/null)
   _l=$(printf '%s' "$_rq" | jq -r '.lease // 1800' 2>/dev/null)
   [ -z "$_hold" ] || _l=0
-  # servers not to move to (the manager's bad servers): tags only
-  _av=$(printf '%s' "$_rq" | jq -c '[.avoid // [] | .[] | strings | select(test("^[A-Za-z0-9_-]+$"))]' 2>/dev/null)
+  # servers not to move to (the manager's bad servers): tags only (OpenWrt's jq has no regex)
+  _av=$(printf '%s' "$_rq" | jq -r '.avoid // [] | .[]? | strings' 2>/dev/null | while IFS= read -r _a; do
+          case "$_a" in ""|*[!A-Za-z0-9_-]*) ;; *) printf '%s\n' "$_a" ;; esac; done | jq -Rsc 'split("\n") | map(select(. != ""))')
   [ -n "$_av" ] || _av='[]'
   case "$_u" in https://?*) ;; *) fail bad_request "an https:// address expected" ;; esac
   case "$_u" in *[!A-Za-z0-9.:/_?=%-]*) fail bad_request "an https:// address expected" ;; esac

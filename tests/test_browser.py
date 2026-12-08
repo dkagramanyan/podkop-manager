@@ -824,6 +824,9 @@ def test_hold_switch_overlap_warnings_switch_counts_and_collapsed_log_lines(tmp_
             page.goto(f"{base}/#/r/1/logs")
             page.wait_for_selector("text=×5")
             assert page.locator(".logline").count() == 2
+            with page.expect_download() as d:
+                page.click("a:has-text('Download')")
+            assert Path(d.value.path()).read_text().count("\n") == 6
             assert errors == [], errors
             browser.close()
     finally:

@@ -46,7 +46,11 @@ export async function viewLogs(main, id) {
     const d = new Date(r.t * 1000);
     return d.toDateString() === today ? (r.time || clock(r.t)) : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${r.time || clock(r.t)}`;
   };
-  const key = (r) => `${r.source}|${r.level}|${String(r.msg || "").replace(/^\[\d+ [\d.]+m?s\] /, "").replace(/\d+/g, "#")}`;
+  // (warnings keep their numbers: "switched from main-4-out to main-1-out" and back are two lines)
+  const key = (r) => {
+    const m = String(r.msg || "").replace(/^\[\d+ [\d.]+m?s\] /, "");
+    return `${r.source}|${r.level}|${r.level === "warn" ? m : m.replace(/\d+/g, "#")}`;
+  };
   const lineEl = (g) => {
     const r = g.last;
     const el = h("div", { class: `logline ${r.level === "error" || r.level === "warn" ? r.level : ""}` },
@@ -94,7 +98,7 @@ export async function viewLogs(main, id) {
 
   const drawFoot = () => put(foot,
     f.buffer ? h("span", {}, `The router's own log buffer, read at ${hhmm(new Date(f.buffer * 1000))}. Filters apply to stored lines.`)
-      : f.from || f.to ? h("span", {}, `Stored lines ${f.from ? `from ${f.from.replace("T", " ")}` : ""}${f.to ? ` to ${f.to.replace("T", " ")}` : " to now"} (up to 5000)`)
+      : f.from || f.to ? h("span", {}, `Stored lines ${f.from ? `from ${f.from.replace("T", " ")}` : ""}${f.to ? ` to ${f.to.replace("T", " ")}` : " on"} (${f.from && !f.to ? "the first" : "the last"} 5000 at most)`)
         : h("span", {}, "Newest at the bottom; repeated lines in a row are shown once with ×N"),
     f.buffer ? h("button", { type: "button", class: "link-btn", onclick: () => { f.buffer = null; drawAll(); load(); } }, "Back to stored lines")
       : h("span", { class: `live${f.follow && S.live ? " on" : ""}` }, h("span", { class: "dot sm" }),
