@@ -15,9 +15,13 @@ Fewer server switches (agent 0.36.0, manager 0.54.0). Update the manager, then
   8 times; 12 of main's switches went to and from one server
   (main-4-out) that passed the test and then reset or timed out real
   connections. With the switch on, the rule stays on its server. It moves
-  only when its sites stop opening (two site checks in a row) or its server
-  fails in sing-box's log, and then to the fastest server that opens the
-  site, where it stays. After a reload or a reboot the manager holds the
+  only when that server stops working, and stays where it moves: the router
+  tests the server every round (15–30 s) and after 2 failures in a row
+  takes URLTest's choice (50 s on openwrt-reserv with the held server
+  blocked; the manager's site checks alone took 2 min 40 s); the manager
+  moves it to the fastest server that opens the rule's site when the site
+  stops opening twice in a row or the server keeps failing in sing-box's
+  log. Not while the provider's line is down. After a reload or a reboot the manager holds the
   rule again on the server URLTest chose (at the next site check, every
   minute by default). Pinned rules
   and the kill switch win over it; **Back to automatic** on Overview lets

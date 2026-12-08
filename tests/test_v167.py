@@ -55,29 +55,34 @@ def test_a_move_of_a_held_rule_is_held_and_skips_bad_servers(tmp_path):
     assert r.stderr.startswith("bad_request")
 
 
-def test_daemon_moves_a_held_rule_whose_server_fails_podkops_test(tmp_path):
+def test_daemon_tests_a_held_server_and_moves_it_after_two_failures(tmp_path):
+    (tmp_path / "delay.main-3-out").write_text("80")
     _switch(tmp_path, "cmd_server_switch main hold", json.dumps({"url": "https://chatgpt.com/"}))
     p = json.loads((tmp_path / "proxies.json").read_text())
     p["proxies"]["main-urltest-out"]["now"] = "main-1-out"          # URLTest moved on; the rule stays
-    p["proxies"]["main-3-out"] = {"history": [{"delay": 80}]}
     p["proxies"]["main-1-out"] = {"history": [{"delay": 60}]}
     (tmp_path / "proxies.json").write_text(json.dumps(p))
+    for _ in range(3):
+        _switch(tmp_path, "swap_round")
+    assert (tmp_path / "selected").read_text().splitlines() == ["main main-3-out"]     # its server answers: kept
+    (tmp_path / "delay.main-3-out").unlink()                                          # now it does not
     _switch(tmp_path, "swap_round")
-    assert (tmp_path / "selected").read_text().splitlines() == ["main main-3-out"]     # its server works: kept
-    p["proxies"]["main-3-out"] = {"history": [{"delay": 80}, {"delay": 0}]}          # now it fails the test
-    (tmp_path / "proxies.json").write_text(json.dumps(p))
+    assert (tmp_path / "selected").read_text().splitlines() == ["main main-3-out"]     # once: not yet
+    _switch(tmp_path, "heal_wan() { return 1; }; swap_round")
+    assert (tmp_path / "selected").read_text().splitlines() == ["main main-3-out"]     # the line is down: stays
     _switch(tmp_path, "swap_round")
     assert (tmp_path / "selected").read_text().splitlines()[-1] == "main main-1-out"
     assert (tmp_path / "run/swap").read_text() == "main\tmain-1-out\t0\tmain-3-out\tchatgpt.com\n"
+    assert not (tmp_path / "run/swap.fail.main").exists()
     ev = (tmp_path / "events").read_text()
     assert '"reason":"test"' in ev and '"held":true' in ev and '"to":"main-1-out"' in ev
-    # URLTest has nothing that answers either: it stays
+    # its new server fails too, and URLTest has nothing that answers: it stays
     p = json.loads((tmp_path / "proxies.json").read_text())
-    p["proxies"]["main-urltest-out"]["now"] = "main-2-out"
+    p["proxies"]["main-urltest-out"]["now"] = "main-1-out"
     p["proxies"]["main-1-out"] = {"history": [{"delay": 0}]}
-    p["proxies"]["main-2-out"] = {"history": [{"delay": 0}]}
     (tmp_path / "proxies.json").write_text(json.dumps(p))
-    _switch(tmp_path, "swap_round")
+    for _ in range(3):
+        _switch(tmp_path, "swap_round")
     assert (tmp_path / "selected").read_text().splitlines()[-1] == "main main-1-out"
 
 

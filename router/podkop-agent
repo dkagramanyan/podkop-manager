@@ -1613,17 +1613,19 @@ zapret_leftovers() {
 # starts the selectors anew and ends it too. Pinned rules are left alone.
 # A rule held on its server (server-switch <s> hold, or a lease of 0) has no
 # end time: it stays on that server until the manager moves it (its sites
-# fail), its server fails podkop's own test (the daemon moves it to URLTest's
-# choice, held there), or a reload starts its selector anew (the manager then
-# holds again).
+# fail), its server fails the daemon's test twice in a row (every round: it
+# goes to URLTest's choice, held there), or a reload starts its selector anew
+# (the manager then holds again).
 # $RUN/swap: <section>\t<server>\t<until, 0: held>\t<from>\t<site>, one per line
 
 SWAP_TIMEOUT=5000    # ms for a server to open the site
+SWAP_TEST_URL=https://www.gstatic.com/generate_204    # a held rule's server, tested every round
 
 swap_active() { awk -F "$TAB" -v s="$1" '$1 == s { f = 1 } END { exit !f }' "$RUN/swap" 2>/dev/null; }
 
 # swap_drop <section> <reason>: its record goes (event server_switch_ended)
 swap_drop() {
+  rm -f "$RUN/swap.fail.$1"
   ( flock 6; awk -F "$TAB" -v s="$1" '$1 != s' "$RUN/swap" > "$RUN/swap.t" 2>/dev/null; mv "$RUN/swap.t" "$RUN/swap"
     [ -s "$RUN/swap" ] || rm -f "$RUN/swap" ) 6> "$RUN/swap.lock"
   event server_switch_ended "$(jq -nc --arg s "$1" --arg r "$2" '{section: $s, reason: $r}')"
@@ -1644,14 +1646,21 @@ swap_round() {
     elif [ "${_xu:-0}" != 0 ] && [ "$_xn" -ge "$_xu" ] && select_server "$_xs" "$_xs-urltest-out"; then
       swap_drop "$_xs" time
     elif [ "${_xu:-0}" = 0 ]; then
-      # held, and its server failed podkop's own test while URLTest has one that
-      # answers: held there at once (the manager's site checks take minutes)
+      # held: its server is tested every round (15 s). Failed twice in a row
+      # while URLTest has a server that answers (and the provider's line is
+      # up): held there at once (the manager's site checks take minutes)
+      _xd=$(clash_get "/proxies/$_xt/delay" --data-urlencode "url=$SWAP_TEST_URL" --data "timeout=$SWAP_TIMEOUT" 2>/dev/null |
+        jq -r '.delay // 0' 2>/dev/null)
+      if [ "${_xd:-0}" != 0 ]; then rm -f "$RUN/swap.fail.$_xs"; continue; fi
+      _xc=$(( $(cat "$RUN/swap.fail.$_xs" 2>/dev/null || echo 0) + 1 )); echo "$_xc" > "$RUN/swap.fail.$_xs"
+      [ "$_xc" -ge 2 ] || continue
       _xh=$(printf '%s' "$_xp" | jq -r --arg s "$_xs" --arg t "$_xt" '
-        def d($x): ((.proxies[$x].history // []) | last | (.delay // 0));
-        def tested($x): ((.proxies[$x].history // []) | length) > 0;
         (.proxies["\($s)-urltest-out"].now // "") as $n
-        | if tested($t) and d($t) == 0 and $n != "" and $n != $t and d($n) > 0 then $n else "" end')
-      if [ -n "$_xh" ] && select_server "$_xs" "$_xh"; then
+        | if $n != "" and $n != $t and ((.proxies[$n].history // []) | last | (.delay // 0)) > 0 then $n else "" end')
+      [ -n "$_xh" ] || continue
+      ! command -v heal_wan >/dev/null 2>&1 || heal_wan || continue
+      if select_server "$_xs" "$_xh"; then
+        rm -f "$RUN/swap.fail.$_xs"
         ( flock 6; { awk -F "$TAB" -v s="$_xs" '$1 != s' "$RUN/swap" 2>/dev/null
                      printf '%s\t%s\t0\t%s\t%s\n' "$_xs" "$_xh" "$_xt" "$_xw"; } > "$RUN/swap.t"
           mv "$RUN/swap.t" "$RUN/swap" ) 6> "$RUN/swap.lock"
