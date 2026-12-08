@@ -259,6 +259,8 @@ export function ruleEditor(w, s, { onRename }) {
       shadowed.length ? h("span", { class: "help" }, `${shadowed.join(", ")} ${shadowed.length === 1 ? "is" : "are"} already caught by rule ${caughtBy(shadowed[0]) + 1}, so ${shadowed.length === 1 ? "it never reaches" : "they never reach"} this one.`) : null,
       b.problemEls("community_lists")),
     userListField(b, "domain"),
+    domainOverlap(o, earlier),
+    hostsInSubnets(o),
     h("div", { style: "display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 10px" },
       userListField(b, "subnet"),
       !extraUi.open ? h("div", { class: "mini" }, h("span", {}, "Lists from URLs or files"),
@@ -316,7 +318,8 @@ export function ruleEditor(w, s, { onRename }) {
       lbl(b, "domain_resolver_dns_server", "DNS server"), h("div", { class: "ctl" }, comboField(b, "domain_resolver_dns_server", optionDef("x", "domain_resolver_dns_server").values), b.was("domain_resolver_dns_server"))) : null]);
 
   // the switches saved on the router at once, at the top: no scrolling to reach them
-  const switches = [ct === "proxy" && (pt === "urltest" || via) ? strictField(w, s) : null, protectField(w, s)].filter(Boolean);
+  const switches = [ct === "proxy" && (pt === "urltest" || via) ? strictField(w, s) : null,
+    ct === "proxy" && pt === "urltest" ? holdField(w, s) : null, protectField(w, s)].filter(Boolean);
   const probe = ct === "proxy" && pt === "urltest" && auto ? panel("probe", "Probe", probeSummary(auto),
     [h("p", { class: "small muted" }, "Saved at once, not in the draft: the probe uses them from its next run."), autoRuleEditor(w, s, auto)], false) : null;
 
@@ -536,6 +539,68 @@ function strictField(w, s) {
     h("span", { style: "font-weight: 500" }, "Kill switch"),
     h("span", {}, off ? `Needs self-heal on for ${watched}, or agent 0.17 (Connection health)`
       : via ? `Through ${via.name}'s servers or nowhere` : "Through its own servers or nowhere")));
+}
+
+// a rule's own domains, as podkop reads them (Off, List or Text)
+function ownDomains(o) {
+  const t = o.user_domain_list_type;
+  const items = t === "text" ? String(o.user_domains_text || "").split(/[\s,]+/) : t === "dynamic" ? asList(o.user_domains) : [];
+  return items.map((x) => x.trim().toLowerCase().replace(/^\./, "")).filter(Boolean);
+}
+
+// the rule (index) whose own domains already catch a domain: podkop matches a domain and all its subdomains
+function catcher(domain, rules) {
+  const parts = domain.split(".");
+  const tails = parts.map((_, i) => parts.slice(i).join("."));
+  return rules.findIndex((r) => { const own = new Set(ownDomains(r.options || {})); return tails.some((t) => own.has(t)); });
+}
+
+// repeated domains, and domains an earlier rule's own domains already catch (they never reach this rule)
+function domainOverlap(o, earlier) {
+  const own = ownDomains(o);
+  const twice = [...new Set(own.filter((d, i) => own.indexOf(d) !== i))];
+  const caught = new Map();
+  for (const d of new Set(own)) {
+    const i = catcher(d, earlier);
+    if (i >= 0) caught.set(i, [...(caught.get(i) || []), d]);
+  }
+  const few = (xs) => xs.length > 4 ? `${xs.slice(0, 4).join(", ")} and ${xs.length - 4} more` : xs.join(", ");
+  const lines = [twice.length ? `Listed twice: ${few(twice)}.` : null,
+    ...[...caught].map(([i, ds]) => `${few(ds)} ${ds.length === 1 ? "is" : "are"} already caught by rule ${i + 1} (${earlier[i].name}), so ${ds.length === 1 ? "it never reaches" : "they never reach"} this one.`)];
+  return lines.some(Boolean) ? h("span", { class: "help" }, lines.filter(Boolean).join(" ")) : null;
+}
+
+// names in the subnet field: podkop takes only IPv4 addresses and subnets there and skips the rest
+function hostsInSubnets(o) {
+  const t = o.user_subnet_list_type;
+  const items = t === "text" ? String(o.user_subnets_text || "").split(/[\s,]+/) : t === "dynamic" ? asList(o.user_subnets) : [];
+  const names = items.map((x) => x.trim()).filter((x) => x && !/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(x));
+  if (!names.length) return null;
+  return h("span", { class: "help", style: "color: var(--warn)" },
+    `Your subnets has ${names.length === 1 ? "a name" : `${names.length} names`} (${names.slice(0, 3).join(", ")}${names.length > 3 ? ", …" : ""}): podkop takes only IPv4 addresses and subnets there and skips ${names.length === 1 ? "it" : "them"}. Put domains under Your domains.`);
+}
+
+// Keep the server while it works (1.67, agent 0.36): the rule stays on its
+// server instead of following URLTest's fastest; it moves only when its sites
+// stop opening, to the fastest server that opens them (saved at once)
+function holdField(w, s) {
+  const heal = w.heal;
+  if (!heal || !Array.isArray(heal.held)) return null;
+  const on = heal.held.includes(s.name);
+  return h("label", { class: "check" },
+    h("input", { type: "checkbox", role: "switch", checked: on, onchange: async (e) => {
+      e.target.disabled = true;
+      try {
+        heal.held = (await api("PUT", `/api/routers/${w.id}/hold`, { section: s.name, on: e.target.checked })).held;
+        toast(e.target.checked ? `${s.name} keeps its server while it works` : `${s.name} follows URLTest's fastest server again`);
+      } catch (err) { toast(err.message, true); }
+      finally { w.redraw(); }
+    } }),
+    h("span", { class: "col", title: "URLTest moves the rule to whichever server answers its test fastest, and every move closes the rule's open connections. "
+        + "With this on, the rule stays on its server; it moves only when its sites stop opening (two site checks in a row) or its server keeps failing in sing-box's log, "
+        + "and then to the fastest server that opens them, never to a server kept out as bad" },
+    h("span", { style: "font-weight: 500" }, "Keep the server while it works"),
+    h("span", {}, "Moves only when its sites stop opening")));
 }
 
 // Protected: the agent never changes this rule at run time, and the router

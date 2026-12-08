@@ -74,8 +74,10 @@ export function usageChart(k) {
 export async function viewUsage(main, id) {
   const page = h("div", { class: "page" });
   put(main, page);
-  let data, histKey = null;
-  const load = async () => { data = await api("GET", `/api/routers/${id}/usage`); };
+  let data, histKey = null, bad = [];
+  const load = async () => {
+    [data, bad] = await Promise.all([api("GET", `/api/routers/${id}/usage`), api("GET", `/api/routers/${id}/bad-servers`).catch(() => [])]);
+  };
   const save = async (k, body) => {
     try { await api("PUT", `/api/keys/${k.id}`, body); await load(); draw(); }
     catch (e) { toast(e.message, true); }
@@ -285,6 +287,20 @@ export async function viewUsage(main, id) {
     b.disabled = false;
   } }, icon("refresh", 15), "Ask providers now");
 
+  // servers whose real connections failed in bursts (1.67): out of the nightly pick and of moves for 7 days
+  const badCard = () => (bad.length ? h("section", { class: "card pad stack", "aria-labelledby": "u-bad" },
+    h("h2", { id: "u-bad" }, "Servers kept out"),
+    h("p", { class: "small muted" }, "Their real connections failed in bursts twice in a day (timeouts, resets) although they passed podkop's speed test. "
+      + "The nightly probe does not pick them, and a rule is not moved to them, until the date shown."),
+    h("div", { class: "scroll-x" }, h("table", {},
+      h("thead", {}, h("tr", {}, ["Server", "Rule", "Kept out since", "Until", ""].map((x) => h("th", {}, x)))),
+      h("tbody", {}, bad.map((b) => h("tr", {}, h("td", {}, b.name, h("div", { class: "xs muted mono" }, b.host)), h("td", {}, b.rule),
+        h("td", {}, longWhen(b.since)), h("td", {}, longWhen(b.until)),
+        h("td", {}, h("button", { type: "button", class: "btn xs", onclick: async () => {
+          try { await api("DELETE", `/api/routers/${id}/bad-servers?key=${encodeURIComponent(b.key)}`); toast(`${b.name} can be picked again`); await load(); draw(); }
+          catch (e) { toast(e.message, true); }
+        } }, "Forgive")))))))) : null);
+
   const addBtn = h("button", { type: "button", class: "btn primary", onclick: () => addKey() }, icon("plus", 15), "Add key");
   const probeCard = nightlyProbeCard(id);         // kept across redraws: it loads and saves on its own
   const draw = () => {
@@ -296,7 +312,7 @@ export async function viewUsage(main, id) {
       old ? h("div", { class: "banner" }, h("span", { class: "dot warn" }),
         h("span", { class: "grow" }, "podkop-agent on this router is too old to count traffic."), h("a", { class: "alink", href: "#/settings" }, "Reinstall agent")) : null,
       warnings(),
-      keysCard(), history(), servers(),
+      keysCard(), history(), servers(), badCard(),
       h("p", { class: "small muted" }, "Provider numbers are read every 10 minutes; the split by rule and server is counted on the router."),
       probeCard);
   };

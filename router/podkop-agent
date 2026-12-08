@@ -12,7 +12,7 @@
 # $SSH_ORIGINAL_COMMAND, requests come as JSON on stdin, answers go as JSON to
 # stdout: {"v":1,"ok":true,"data":...} or {"v":1,"ok":false,"error":{...}}.
 
-AGENT_VERSION="0.35.0"
+AGENT_VERSION="0.36.0"
 PROTO=1
 ETC=/etc/podkop-agent
 RUN=/tmp/podkop-agent
@@ -36,8 +36,8 @@ reply() { printf '{"v":%s,"ok":true,"data":%s}\n' "$PROTO" "${1:-null}"; exit 0;
 
 capabilities() {
   if command -v cmd_diagnostics >/dev/null 2>&1 && command -v cmd_eligibility >/dev/null 2>&1; then
-    if command -v heal_check >/dev/null 2>&1; then printf '["diagnostics","eligibility","heal","strict","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch"]'
-    else printf '["diagnostics","eligibility","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch"]'; fi
+    if command -v heal_check >/dev/null 2>&1; then printf '["diagnostics","eligibility","heal","strict","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch","server-hold"]'
+    else printf '["diagnostics","eligibility","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch","server-hold"]'; fi
   else printf '["resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check"]'; fi
 }
 
@@ -1611,14 +1611,21 @@ zapret_leftovers() {
 # the fastest one that opens it, in RAM only, for a while (a lease), and then
 # back to podkop's own choice. A reload of sing-box (an apply, self-heal)
 # starts the selectors anew and ends it too. Pinned rules are left alone.
-# $RUN/swap: <section>\t<server>\t<until>\t<from>\t<site>, one per line
+# A rule held on its server (server-switch <s> hold, or a lease of 0) has no
+# end time: it stays on that server until the manager moves it (its sites
+# fail), its server fails the daemon's test twice in a row (every round: it
+# goes to URLTest's choice, held there), or a reload starts its selector anew
+# (the manager then holds again).
+# $RUN/swap: <section>\t<server>\t<until, 0: held>\t<from>\t<site>, one per line
 
 SWAP_TIMEOUT=5000    # ms for a server to open the site
+SWAP_TEST_URL=https://www.gstatic.com/generate_204    # a held rule's server, tested every round
 
 swap_active() { awk -F "$TAB" -v s="$1" '$1 == s { f = 1 } END { exit !f }' "$RUN/swap" 2>/dev/null; }
 
 # swap_drop <section> <reason>: its record goes (event server_switch_ended)
 swap_drop() {
+  rm -f "$RUN/swap.fail.$1"
   ( flock 6; awk -F "$TAB" -v s="$1" '$1 != s' "$RUN/swap" > "$RUN/swap.t" 2>/dev/null; mv "$RUN/swap.t" "$RUN/swap"
     [ -s "$RUN/swap" ] || rm -f "$RUN/swap" ) 6> "$RUN/swap.lock"
   event server_switch_ended "$(jq -nc --arg s "$1" --arg r "$2" '{section: $s, reason: $r}')"
@@ -1636,8 +1643,30 @@ swap_round() {
     [ -n "$_xs" ] || continue
     if [ "$(printf '%s' "$_xp" | jq -r --arg g "$_xs-out" '.proxies[$g].now // ""')" != "$_xt" ]; then
       swap_drop "$_xs" replaced
-    elif [ "$_xn" -ge "${_xu:-0}" ] && select_server "$_xs" "$_xs-urltest-out"; then
+    elif [ "${_xu:-0}" != 0 ] && [ "$_xn" -ge "$_xu" ] && select_server "$_xs" "$_xs-urltest-out"; then
       swap_drop "$_xs" time
+    elif [ "${_xu:-0}" = 0 ]; then
+      # held: its server is tested every round (15 s). Failed twice in a row
+      # while URLTest has a server that answers (and the provider's line is
+      # up): held there at once (the manager's site checks take minutes)
+      _xd=$(clash_get "/proxies/$_xt/delay" --data-urlencode "url=$SWAP_TEST_URL" --data "timeout=$SWAP_TIMEOUT" 2>/dev/null |
+        jq -r '.delay // 0' 2>/dev/null)
+      if [ "${_xd:-0}" != 0 ]; then rm -f "$RUN/swap.fail.$_xs"; continue; fi
+      _xc=$(( $(cat "$RUN/swap.fail.$_xs" 2>/dev/null || echo 0) + 1 )); echo "$_xc" > "$RUN/swap.fail.$_xs"
+      [ "$_xc" -ge 2 ] || continue
+      _xh=$(printf '%s' "$_xp" | jq -r --arg s "$_xs" --arg t "$_xt" '
+        (.proxies["\($s)-urltest-out"].now // "") as $n
+        | if $n != "" and $n != $t and ((.proxies[$n].history // []) | last | (.delay // 0)) > 0 then $n else "" end')
+      [ -n "$_xh" ] || continue
+      ! command -v heal_wan >/dev/null 2>&1 || heal_wan || continue
+      if select_server "$_xs" "$_xh"; then
+        rm -f "$RUN/swap.fail.$_xs"
+        ( flock 6; { awk -F "$TAB" -v s="$_xs" '$1 != s' "$RUN/swap" 2>/dev/null
+                     printf '%s\t%s\t0\t%s\t%s\n' "$_xs" "$_xh" "$_xt" "$_xw"; } > "$RUN/swap.t"
+          mv "$RUN/swap.t" "$RUN/swap" ) 6> "$RUN/swap.lock"
+        event server_switched "$(jq -nc --arg s "$_xs" --arg f "$_xt" --arg t "$_xh" \
+          '{section: $s, from: $f, to: $t, lease: 0, held: true, reason: "test"}')"
+      fi
     fi
   done < "$RUN/swap.r"
   rm -f "$RUN/swap.r"
@@ -1646,14 +1675,19 @@ swap_round() {
 swaps_json() {
   if [ -s "$RUN/swap" ]; then
     jq -Rsc 'split("\n") | map(select(. != "") | split("\t")
-      | {section: .[0], server: .[1], until: (.[2] | tonumber? // 0), from: .[3], site: .[4]})' "$RUN/swap"
+      | {section: .[0], server: .[1], until: (.[2] | tonumber? // 0), from: .[3], site: .[4]}
+      | .hold = (.until == 0))' "$RUN/swap"
   else echo '[]'; fi
 }
 
-# server-switch <section>: stdin {"url": "https://<site>/", "lease": s} -> every
-# server of the rule's URLTest group tested with the site; the rule goes to
-# the fastest that opens it, unless its server opens it now or none does ->
-# {section, switched, from, to, reason, results: {server: ms or 0}}
+# server-switch <section>: stdin {"url": "https://<site>/", "lease": s, "avoid": [server]}
+# -> every server of the rule's URLTest group (but those to avoid) tested with
+# the site; the rule goes to the fastest that opens it, unless its server opens
+# it now or none does -> {section, switched, from, to, reason, results: {server: ms or 0}}
+# A lease of 0: held there, no end time.
+# server-switch <section> hold: stdin {"url", "avoid"} -> the rule held on the
+# server its URLTest group uses now (when that one is to be avoided: on the
+# fastest other that opens the site) -> {section, switched, held, to}
 # server-switch <section> auto: back to podkop's own choice now
 cmd_server_switch() {
   _s=${1:-}
@@ -1666,13 +1700,19 @@ cmd_server_switch() {
     swap_drop "$_s" asked
     reply "$(jq -nc --arg s "$_s" '{section: $s, switched: true, to: "auto"}')"
   fi
+  _hold=; [ "${2:-}" = hold ] && _hold=1
   _rq=$(head -c 4096)
   _u=$(printf '%s' "$_rq" | jq -r '.url // ""' 2>/dev/null)
   _l=$(printf '%s' "$_rq" | jq -r '.lease // 1800' 2>/dev/null)
+  [ -z "$_hold" ] || _l=0
+  # servers not to move to (the manager's bad servers): tags only (OpenWrt's jq has no regex)
+  _av=$(printf '%s' "$_rq" | jq -r '.avoid // [] | .[]? | strings' 2>/dev/null | while IFS= read -r _a; do
+          case "$_a" in ""|*[!A-Za-z0-9_-]*) ;; *) printf '%s\n' "$_a" ;; esac; done | jq -Rsc 'split("\n") | map(select(. != ""))')
+  [ -n "$_av" ] || _av='[]'
   case "$_u" in https://?*) ;; *) fail bad_request "an https:// address expected" ;; esac
   case "$_u" in *[!A-Za-z0-9.:/_?=%-]*) fail bad_request "an https:// address expected" ;; esac
   case "$_l" in ""|*[!0-9]*) fail bad_request "lease in seconds expected" ;; esac
-  [ "$_l" -ge 60 ] && [ "$_l" -le 7200 ] || fail bad_request "lease of 60 to 7200 seconds expected"
+  [ "$_l" = 0 ] || { [ "$_l" -ge 60 ] && [ "$_l" -le 7200 ]; } || fail bad_request "lease of 0 (held) or 60 to 7200 seconds expected"
   flock -n "$RUN/apply.lock" true || fail busy "configuration is being applied"
   # the provider's line is down: every server fails, none would be better
   ! command -v heal_wan >/dev/null 2>&1 || heal_wan || fail wan_down "the provider's line does not answer"
@@ -1685,11 +1725,24 @@ cmd_server_switch() {
   _now=$(printf '%s' "$_p" | jq -r --arg s "$_s" '.proxies["\($s)-out"].now // "" | if . == "\($s)-urltest-out" then empty else . end')
   [ -n "$_now" ] || _now=$(printf '%s' "$_p" | jq -r --arg s "$_s" '.proxies["\($s)-urltest-out"].now // ""')
   case "$_now" in *-strict-out) fail closed "the kill switch of $_s is closed: none of its servers answers" ;; esac
+  # hold: the server URLTest chose stays, unless it is one to avoid
+  if [ -n "$_hold" ] && [ -n "$_now" ] && ! printf '%s' "$_av" | jq -e --arg n "$_now" 'index($n)' >/dev/null; then
+    if swap_active "$_s" && [ "$(printf '%s' "$_p" | jq -r --arg g "$_s-out" '.proxies[$g].now // ""')" = "$_now" ]; then
+      reply "$(jq -nc --arg s "$_s" --arg t "$_now" '{section: $s, switched: false, held: true, to: $t, reason: "held already"}')"
+    fi
+    select_server "$_s" "$_now" || fail clash "could not hold $_s-out on $_now"
+    _w=${_u#https://}; _w=${_w%%/*}
+    ( flock 6; { awk -F "$TAB" -v s="$_s" '$1 != s' "$RUN/swap" 2>/dev/null
+                 printf '%s\t%s\t0\t%s\t%s\n' "$_s" "$_now" "$_now" "$_w"; } > "$RUN/swap.t"
+      mv "$RUN/swap.t" "$RUN/swap" ) 6> "$RUN/swap.lock"
+    reply "$(jq -nc --arg s "$_s" --arg t "$_now" '{section: $s, switched: false, held: true, to: $t}')"
+  fi
   _d=$(mktemp -d "$RUN/switch.XXXXXX") || fail error "cannot create test directory"
   jq -r --arg g "$_s-urltest-out" '.outbounds[]? | select(.tag == $g) | ((.outbounds // []) + (.fallbacks // []))[:12][]' "$_cfg" | {
     while IFS= read -r _m; do
       case "$_m" in ""|*[!A-Za-z0-9_-]*) continue ;; esac
       printf '%s' "$_p" | jq -e --arg g "$_s-out" --arg m "$_m" '.proxies[$g].all // [] | index($m)' >/dev/null || continue
+      printf '%s' "$_av" | jq -e --arg m "$_m" 'index($m) | not' >/dev/null || continue
       ( _r=$(clash_get "/proxies/$_m/delay" --data-urlencode "url=$_u" --data "timeout=$SWAP_TIMEOUT" 2>/dev/null |
           jq -r '.delay // 0' 2>/dev/null)
         printf '%s\t%s\n' "$_m" "${_r:-0}" > "$_d/$_m" ) &
@@ -1700,18 +1753,18 @@ cmd_server_switch() {
   [ -n "$_res" ] || _res='{}'
   _best=$(printf '%s' "$_res" | jq -r --arg n "$_now" 'to_entries | map(select(.value > 0 and .key != $n)) | sort_by(.value) | first | .key // ""')
   _base=$(jq -nc --arg s "$_s" --arg f "$_now" --argjson r "$_res" '{section: $s, from: $f, results: $r}')
-  if [ "$(printf '%s' "$_res" | jq -r --arg n "$_now" '.[$n] // 0')" != 0 ]; then
+  if [ -z "$_hold" ] && [ "$(printf '%s' "$_res" | jq -r --arg n "$_now" '.[$n] // 0')" != 0 ]; then
     reply "$(printf '%s' "$_base" | jq -c '. + {switched: false, reason: "its server opens the site now"}')"
   fi
   [ -n "$_best" ] || reply "$(printf '%s' "$_base" | jq -c '. + {switched: false, reason: "none of its servers opens the site"}')"
   select_server "$_s" "$_best" || fail clash "could not switch $_s-out to $_best"
   _w=${_u#https://}; _w=${_w%%/*}
   ( flock 6; { awk -F "$TAB" -v s="$_s" '$1 != s' "$RUN/swap" 2>/dev/null
-               printf '%s\t%s\t%s\t%s\t%s\n' "$_s" "$_best" "$(( $(date +%s) + _l ))" "$_now" "$_w"; } > "$RUN/swap.t"
+               printf '%s\t%s\t%s\t%s\t%s\n' "$_s" "$_best" "$(if [ "$_l" = 0 ]; then echo 0; else echo $(( $(date +%s) + _l )); fi)" "$_now" "$_w"; } > "$RUN/swap.t"
     mv "$RUN/swap.t" "$RUN/swap" ) 6> "$RUN/swap.lock"
   event server_switched "$(jq -nc --arg s "$_s" --arg f "$_now" --arg t "$_best" --arg w "$_w" --argjson l "$_l" \
-    '{section: $s, from: $f, to: $t, site: $w, lease: $l}')"
-  reply "$(printf '%s' "$_base" | jq -c --arg t "$_best" '. + {switched: true, to: $t}')"
+    '{section: $s, from: $f, to: $t, site: $w, lease: $l} + (if $l == 0 then {held: true} else {} end)')"
+  reply "$(printf '%s' "$_base" | jq -c --arg t "$_best" --argjson l "$_l" '. + {switched: true, to: $t} + (if $l == 0 then {held: true} else {} end)')"
 }
 
 # --- watched servers: an alert when one stops answering ------------------------------------

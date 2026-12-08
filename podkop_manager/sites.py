@@ -50,6 +50,18 @@ ERRORS_SECONDS = 300     # ... within this time
 SWITCH_LEASE = 1800      # s on the other server, then podkop's own choice again
 SWITCH_PAUSE = 300       # s between two tries for one rule
 NONE_PAUSE = 1800        # ... after a try in which none of its servers opened the site
+# errors of a server in sing-box's log that count (the server itself fails: every destination through it)
+SERVER_ERRORS = ("deadline exceeded", "i/o timeout", "connection reset by peer", ": eof")
+
+# a rule held on its server (1.67): it stays there while its sites open
+HOLD_RETRY = 60          # s between two tries to hold one rule again (after a reload, say)
+HOLD_SITE = "www.gstatic.com"    # tested with when the rule has no site of its own
+
+# bad servers (1.67): a server whose real connections fail in bursts is kept out
+BAD_BURSTS = 2           # bursts (ERRORS in ERRORS_SECONDS to 2 destinations) ...
+BAD_WINDOW = 86400       # ... within a day
+BAD_DAYS = 7             # kept out of the nightly pick and of moves for this long
+LINE_TAGS = 3            # this many servers failing at once: the line, not the servers
 
 
 def is_fake(ip: str) -> bool:

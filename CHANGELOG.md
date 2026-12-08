@@ -3,6 +3,52 @@
 Versions are podkop-probe's (`probe.sh`); a release also carries
 podkop-agent and podkop-manager.
 
+## 1.67.0 — 2026-12-08
+
+Fewer server switches (agent 0.36.0, manager 0.54.0). Update the manager, then
+**Update agent** on each router.
+
+- **Keep the server while it works** (a switch on each URLTest rule's page).
+  podkop's URLTest moves a rule to whichever server answers its small test
+  fastest, and each move closes the rule's open connections. On
+  openwrt-main, 2026-12-08 15:16–17:40, main switched 17 times and youtube
+  8 times; 12 of main's switches went to and from one server
+  (main-4-out) that passed the test and then reset or timed out real
+  connections. With the switch on, the rule stays on its server. It moves
+  only when that server stops working, and stays where it moves: the router
+  tests the server every round (15–30 s) and after 2 failures in a row
+  takes URLTest's choice (50 s on openwrt-reserv with the held server
+  blocked; the manager's site checks alone took 2 min 40 s); the manager
+  moves it to the fastest server that opens the rule's site when the site
+  stops opening twice in a row or the server keeps failing in sing-box's
+  log. Not while the provider's line is down. After a reload or a reboot the manager holds the
+  rule again on the server URLTest chose (at the next site check, every
+  minute by default). Pinned rules
+  and the kill switch win over it; **Back to automatic** on Overview lets
+  URLTest choose once, and the rule is held there again. RAM only on the
+  router.
+- **Servers kept out.** A server whose real connections fail in a burst (3
+  timeouts, resets or closed connections to 2 sites or more in 5 minutes),
+  twice in a day, is kept out of the nightly probe's pick and out of moves
+  for 7 days. Not when several servers fail at once (the line, not the
+  servers). Listed on **Keys and usage** with a **Forgive** button; a
+  message is sent (event server_bad). sing-box's 5-second `i/o timeout`,
+  `connection reset by peer` and `EOF` now count, not only the 15-second
+  `context deadline exceeded`: main-4-out's failures were of the first kind
+  and were never noticed.
+- **Server switches** on **Connection health**: each URLTest rule's switches
+  in the last 24 hours and 7 days (podkop's own moves while the rule follows
+  them, and the manager's moves).
+- **Logs**: a time range (From … to), repeated lines in a row shown once
+  with ×N (the 2026-12-08 log: 1002 lines → 244), the date on lines from
+  earlier days, and **Download** of the lines the filters show (up to
+  20000). Errors of a VPN rule while its tunnel is down (`no such network
+  interface`) are unimportant lines, hidden unless asked (half of that log).
+- **Rule page**: domains listed twice, domains an earlier rule's own domains
+  already catch (podkop matches a domain and all its subdomains), and names
+  put under **Your subnets** (podkop takes only IPv4 there and skips them)
+  are shown under the lists.
+
 ## 1.66.0 — 2026-12-07
 
 Site checks, and rules moved off servers that fail (agent 0.35.0, manager 0.53.0). Update the manager, then

@@ -37,8 +37,12 @@ TEXT = {
     "server_down": lambda d: f"{d.get('section')}: watched server {d.get('name') or d.get('server')} does not answer (3 tests in a row)",
     "server_up": lambda d: f"{d.get('section')}: watched server {d.get('name')} answers again"
                            + (f" after {span(d['down_for'])}" if isinstance(d.get("down_for"), (int, float)) else ""),
-    "server_switched": lambda d: f"{d.get('section')}: {d.get('from_name') or d.get('from')} did not open {d.get('site')}; "
-                                 f"switched to {d.get('to_name') or d.get('to')} for {span(d.get('lease') or 1800)}",
+    "server_switched": lambda d: f"{d.get('section')}: {d.get('from_name') or d.get('from')} "
+                                 + ("failed podkop's test; " if d.get("reason") == "test" else f"did not open {d.get('site')}; ")
+                                 + f"switched to {d.get('to_name') or d.get('to')}"
+                                 + (", held there" if d.get("held") else f" for {span(d.get('lease') or 1800)}"),
+    "server_bad": lambda d: f"{d.get('rule')}: {d.get('server')} failed real connections twice in a day; "
+                            "kept out of the nightly pick and of moves for 7 days",
     "zapret_removed": lambda d: "zapret was removed from the router (agent 0.32): its rules use their servers",
     "settings_failed": lambda d: "the loaded config's settings were set only partly: " + "; ".join(d.get("failed") or []),
     "group_stuck": lambda d: f"{d.get('section')}: sing-box kept {d.get('server')}, which does not answer, although another server did; podkop is restarted",

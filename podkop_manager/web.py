@@ -423,16 +423,35 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
         router_or_404(rid)
         return db.events(rid, max(1, min(limit, 1000)))
 
-    @app.get("/api/routers/{rid}/logs", dependencies=[api])
-    async def logs(rid: int, q: str = "", limit: int = 500, source: str = "", level: str = ""):
-        """Stored lines, oldest first; source and level take comma separated values."""
+    def stored_logs(rid: int, q: str, limit: int, source: str, level: str, since: float | None, until: float | None):
         router_or_404(rid)
         split = lambda v: [x for x in v.split(",") if x]  # noqa: E731
-        rows = db.logs(rid, q, max(1, min(limit, 5000)), split(source), split(level))
+        # a start without an end: the lines from that time on, not the newest ones
+        return db.logs(rid, q, limit, split(source), split(level), since=since, until=until,
+                       first=since is not None and until is None)
+
+    @app.get("/api/routers/{rid}/logs", dependencies=[api])
+    async def logs(rid: int, q: str = "", limit: int = 500, source: str = "", level: str = "",
+                   since: float | None = None, until: float | None = None):
+        """Stored lines, oldest first (the newest `limit` of them, or of those
+        between since and until, in seconds since 1970); source and level take
+        comma separated values."""
+        rows = stored_logs(rid, q, max(1, min(limit, 5000)), source, level, since, until)
         for r in rows:
             p = podkop.parse_log(r["line"])
             r["time"], r["msg"] = p["time"], p["msg"]
         return rows
+
+    @app.get("/api/routers/{rid}/logs.txt", dependencies=[api])
+    async def logs_text(rid: int, q: str = "", source: str = "", level: str = "",
+                        since: float | None = None, until: float | None = None):
+        """The same lines as a text file (up to 20000), each with the date this server stored it."""
+        rows = stored_logs(rid, q, 20000, source, level, since, until)
+        text = "".join(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['t']))}  {r['line']}\n" for r in rows)
+        name = f"podkop-log-{router_or_404(rid).row['name']}-{time.strftime('%Y-%m-%d-%H%M')}.txt"
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+        return Response(text, media_type="text/plain; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{safe}"'})
 
     @app.get("/api/routers/{rid}/logs/recent", dependencies=[api])
     async def recent_logs(rid: int, lines: int = 300):
@@ -645,6 +664,8 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
                 "needs_heal": agent < [0, 17, 0],      # before 0.17 the kill switch worked only with self-heal on
                 # protected rules (agent 0.24): None = this agent cannot
                 "protected": (rt.status or {}).get("protected"),
+                # rules held on their server (1.67, agent 0.36): None = this agent cannot
+                "held": hub.hold_list(rid) if "server-hold" in (((rt.status or {}).get("agent") or {}).get("capabilities") or []) else None,
                 "groups": (heal or {}).get("groups", {})}
 
     @app.put("/api/routers/{rid}/heal", dependencies=[api])
@@ -697,6 +718,55 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
             out = await rt.agent.call("protect", payload={"sections": sections}, timeout=60)
             await hub.refresh(rt)
         return out
+
+    @app.put("/api/routers/{rid}/hold", dependencies=[api])
+    async def hold_rule(rid: int, body: dict):
+        """{"section", "on"}: the rule stays on its server while its sites open
+        (1.67); off: back to podkop's own choice at once."""
+        rt = router_or_404(rid)
+        sec, on = body.get("section"), body.get("on")
+        if not isinstance(sec, str) or not isinstance(on, bool):
+            raise HTTPException(400, "section and on expected")
+        if "server-hold" not in (((rt.status or {}).get("agent") or {}).get("capabilities") or []):
+            raise HTTPException(409, "update the agent (0.36) to hold a rule on its server")
+        async with switch_lock(rid):
+            held = [x for x in hub.hold_list(rid) if x != sec] + ([sec] if on else [])
+            db.set_setting(f"hold:{rid}", held or None)
+            rt.hold_after.pop(sec, None)
+            if on:
+                await hub.keep_holds(rt)
+            elif any(x.get("section") == sec and x.get("hold") for x in (rt.status or {}).get("switched") or []):
+                await rt.agent.call("server-switch", sec, "auto", timeout=60)
+            await hub.refresh(rt)
+        return {"held": held}
+
+    @app.get("/api/routers/{rid}/switches", dependencies=[api])
+    async def switch_counts(rid: int):
+        """How often each rule's traffic went to another server: the last day and week."""
+        rt = router_or_404(rid)
+        now = time.time()
+        day, week = db.switch_counts(rid, now - 86400), db.switch_counts(rid, now - 7 * 86400)
+        cfg = (rt.config or {}).get("config") or {"sections": []}
+        names = [s["name"] for s in cfg["sections"] if s.get("type") == "section"
+                 and (s.get("options") or {}).get("proxy_config_type") == "urltest"]
+        names += sorted(set(week) - set(names))
+        held = set(hub.hold_list(rid))
+        return {"rules": [{"rule": n, "day": day.get(n, 0), "week": week.get(n, 0), "held": n in held} for n in names]}
+
+    @app.get("/api/routers/{rid}/bad-servers", dependencies=[api])
+    async def bad_servers(rid: int):
+        """Servers kept out of the nightly pick and of moves (their real connections failed in bursts)."""
+        router_or_404(rid)
+        return [{"key": k, "name": v.get("name"), "host": v.get("host"), "rule": v.get("rule"),
+                 "since": v.get("since"), "until": v.get("until")}
+                for k, v in sorted(hub.bad_servers(rid).items(), key=lambda kv: -kv[1].get("since", 0))]
+
+    @app.delete("/api/routers/{rid}/bad-servers", dependencies=[api])
+    async def forgive_server(rid: int, key: str):
+        router_or_404(rid)
+        if not hub.forgive(rid, key):
+            raise HTTPException(404, "no such server")
+        return {"ok": True}
 
     @app.put("/api/routers/{rid}/safe-mode", dependencies=[api])
     async def safe_mode(rid: int, body: dict):

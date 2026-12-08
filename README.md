@@ -118,6 +118,14 @@ that already runs there are taken into **Keys and usage** and the rules.
   in 5 minutes in sing-box's log, the rule moves to the fastest of its
   servers that opens the site, for 30 minutes (RAM only; pinned rules are
   left alone; **Back to automatic** on Overview ends it).
+- **Keep the server while it works** (a switch on a URLTest rule's page,
+  agent 0.36): the rule stays on its server instead of following URLTest's
+  fastest, and moves (and stays) only when its sites stop opening or its
+  server keeps failing. Fewer switches, so fewer dropped connections;
+  **Connection health → Server switches** counts them per rule.
+- **Servers kept out** (**Keys and usage**): a server whose real
+  connections fail in bursts twice in a day is left out of the nightly pick
+  and of moves for 7 days; **Forgive** takes it back at once.
 - **Self-heal** (on by default, **Connection health → Self-heal**): the
   router tests the server each URLTest rule uses every 30 s; when none of the
   rule's own servers answers in two checks in a row (30–75 s) while the
