@@ -153,6 +153,8 @@ class RouterRuntime:
         self.site_fails: dict[str, int] = {}        # rule -> site checks in a row in which none of its sites opened
         self.server_errors: dict[str, list] = {}    # server -> times of its timeouts in sing-box's log, with the destination
         self.switch_after: dict[str, float] = {}    # rule -> no switch try before this time
+        self.hold_after: dict[str, float] = {}      # rule -> no try to hold it again before this time
+        self.burst_at: dict[str, float] = {}        # server -> when its last burst of errors was counted
 
     def snapshot(self) -> dict:
         return {"id": self.id, "name": self.row["name"], "host": self.row["host"], "port": self.row["port"],
@@ -478,11 +480,14 @@ class Hub:
             if p["level"] != "noise" and (observation := reliability.log_observation(line)):
                 self.observe(rt, "router", observation)
                 self._server_error(rt, observation)
+                self._urltest_switch(rt, observation)
             self.publish({"type": "log", "router_id": rt.id, "line": line, "t": time.time(), **p})
             return
         data = {k: v for k, v in m.items() if k not in ("id", "t", "type")}
         if typ == "server_switched":        # the servers' names, for the message and the events list
             data.update(from_name=rt.names.get(data.get("from"), data.get("from")), to_name=rt.names.get(data.get("to"), data.get("to")))
+            if data.get("section"):
+                self.db.add_switch(rt.id, str(data["section"]), str(data.get("from") or ""), str(data.get("to") or ""), "moved")
         self.db.add_event(rt.id, typ, dict(data, agent_time=m.get("t")))
         if typ in ALERT_EVENTS:
             rt.alert = {"type": typ, "t": time.time()}
@@ -556,6 +561,8 @@ class Hub:
                     rt.sites = {"off": True}
                 elif rt.online and rt.status:
                     await self.check_sites(rt, opts)
+                if rt.online and rt.status:
+                    await self.keep_holds(rt)
             except AgentError as e:
                 if e.code != "busy":        # an apply: the last result stays until the next round
                     rt.sites = {**rt.sites, "error": e.message, "error_t": time.time()}
@@ -593,26 +600,124 @@ class Hub:
                 self._background(rt, self.switch_server(rt, rule, next(iter(v["sites"])), "its sites did not open"))
 
     def _server_error(self, rt: RouterRuntime, obs: dict) -> None:
-        """A timeout through the server a URLTest rule uses now, in sing-box's
-        log: ERRORS of them in ERRORS_SECONDS, to 2 destinations at least (a
-        bad server fails everything; one dead site is not its fault) ->
-        another of its servers."""
-        if obs.get("kind") != "transport" or "deadline exceeded" not in obs.get("message", ""):
-            return
-        tag, cfg = obs.get("scope", ""), (rt.config or {}).get("config") or {}
-        rule = next((r for r, t in reliability.selections(cfg, rt.proxies).items() if t == tag), None)
-        if not rule or not self.db.get_setting(f"site_checks:{rt.id}", sites.DEFAULTS).get("auto_switch", True):
+        """A server of a rule fails in sing-box's log (a timeout, a reset, a
+        closed connection: SERVER_ERRORS): ERRORS of them in ERRORS_SECONDS,
+        to 2 destinations at least (a bad server fails everything; one dead
+        site is not its fault), is a burst. A burst counts towards the
+        server's bad mark (bad_burst); when it is the server a URLTest rule
+        uses now, the rule moves to another of its servers."""
+        msg = obs.get("message", "").lower()
+        tag = obs.get("scope", "")
+        if obs.get("kind") != "transport" or not podkop.SERVER_TAG.fullmatch(tag) \
+                or not any(x in msg for x in sites.SERVER_ERRORS):
             return
         now, host = time.time(), obs.get("destination", "").rsplit(":", 1)[0]
         seen = [x for x in rt.server_errors.get(tag, []) if now - x[0] < sites.ERRORS_SECONDS] + [(now, host)]
         rt.server_errors[tag] = seen
-        if len(seen) >= sites.ERRORS and len({h for _, h in seen}) >= 2:
-            rt.server_errors.pop(tag, None)
-            # the rule's own site, else the site that failed last (a name, not an address)
-            names = [h for _, h in reversed(seen) if sites.NAME.fullmatch(h.lower())]
+        if len(seen) < sites.ERRORS or len({h for _, h in seen}) < 2:
+            return
+        rt.server_errors.pop(tag, None)
+        # several servers fail at once: the provider's line or the router, not the servers
+        failing = [t for t, v in rt.server_errors.items() if v and now - v[-1][0] < sites.ERRORS_SECONDS]
+        if len(failing) + 1 < sites.LINE_TAGS:
+            self.bad_burst(rt, tag, now)
+        cfg = (rt.config or {}).get("config") or {}
+        rule = next((r for r, t in reliability.selections(cfg, rt.proxies).items() if t == tag), None)
+        if not rule or not self.db.get_setting(f"site_checks:{rt.id}", sites.DEFAULTS).get("auto_switch", True):
+            return
+        # the rule's own site, else the site that failed last (a name, not an address)
+        names = [h for _, h in reversed(seen) if sites.NAME.fullmatch(h.lower())]
+        own = list((((rt.sites or {}).get("rules") or {}).get(rule) or {}).get("sites") or {})
+        site = (own or names or [sites.HOLD_SITE])[0]
+        self._background(rt, self.switch_server(rt, rule, site, f"{tag} failed {len(seen)} times in {sites.ERRORS_SECONDS // 60} min"))
+
+    # --- bad servers (1.67): kept out of the nightly pick and of moves for a while -------------
+    def bad_burst(self, rt: RouterRuntime, tag: str, now: float | None = None) -> None:
+        """A burst of errors of one server (at most one counted in ERRORS_SECONDS);
+        BAD_BURSTS of them in BAD_WINDOW mark it bad for BAD_DAYS."""
+        now = time.time() if now is None else now
+        if now - rt.burst_at.get(tag, 0) < sites.ERRORS_SECONDS:
+            return
+        rt.burst_at[tag] = now
+        rule, link = podkop.tag_links((rt.config or {}).get("config") or {}).get(tag, ("", ""))
+        if not link:
+            return
+        key, bad = podkop.server_key(link), self.db.get_setting(f"bad_servers:{rt.id}", {}) or {}
+        b = bad.get(key) or {}
+        b.update(name=podkop.link_name(link), host=podkop.link_host(link), rule=rule,
+                 bursts=[t for t in b.get("bursts", []) if now - t < sites.BAD_WINDOW] + [now])
+        if len(b["bursts"]) >= sites.BAD_BURSTS and b.get("until", 0) <= now:
+            b.update(since=now, until=now + sites.BAD_DAYS * 86400)
+            self._event(rt, "server_bad", {"server": b["name"], "rule": rule, "tag": tag, "until": b["until"]})
+        bad[key] = b
+        self.db.set_setting(f"bad_servers:{rt.id}", bad)
+
+    def bad_servers(self, rid: int, now: float | None = None) -> dict:
+        """server_key -> its record, for the servers kept out now."""
+        now = time.time() if now is None else now
+        return {k: v for k, v in (self.db.get_setting(f"bad_servers:{rid}", {}) or {}).items() if v.get("until", 0) > now}
+
+    def forgive(self, rid: int, key: str) -> bool:
+        bad = self.db.get_setting(f"bad_servers:{rid}", {}) or {}
+        if key not in bad:
+            return False
+        del bad[key]
+        self.db.set_setting(f"bad_servers:{rid}", bad or None)
+        return True
+
+    def _avoid_tags(self, rt: RouterRuntime, rule: str) -> list:
+        """The rule's servers (sing-box tags) that are kept out now."""
+        bad = self.bad_servers(rt.id)
+        return sorted(t for t, (r, link) in podkop.tag_links((rt.config or {}).get("config") or {}).items()
+                      if r == rule and podkop.server_key(link) in bad)
+
+    # --- switches (1.67): counted per rule -----------------------------------------------------
+    @staticmethod
+    def pinned(rt: RouterRuntime) -> set:
+        return {p.get("section") for p in (rt.status or {}).get("pins") or [] if isinstance(p, dict)}
+
+    def held(self, rt: RouterRuntime) -> set:
+        """Rules whose selector is not on podkop's URLTest now: held, moved for a while, or pinned."""
+        return {x.get("section") for x in (rt.status or {}).get("switched") or []} | self.pinned(rt)
+
+    def _urltest_switch(self, rt: RouterRuntime, obs: dict) -> None:
+        """podkop's URLTest moved to another server: counted when the rule's
+        traffic follows it (not held, moved or pinned)."""
+        if obs.get("kind") != "switch" or not obs.get("scope", "").endswith("-urltest-out"):
+            return
+        rule = obs["scope"][:-len("-urltest-out")]
+        if rule not in self.held(rt):
+            self.db.add_switch(rt.id, rule, obs.get("previous", ""), obs.get("server", ""), "urltest")
+
+    # --- held rules (1.67): a rule stays on its server while its sites open ---------------------
+    def hold_list(self, rid: int) -> list:
+        return list(self.db.get_setting(f"hold:{rid}", []) or [])
+
+    async def keep_holds(self, rt: RouterRuntime) -> None:
+        """Each held rule that is not on a server of its own now (a reload, a
+        restart of the router, just switched on) is held on the server its
+        URLTest uses (unless that one is bad)."""
+        held = self.hold_list(rt.id)
+        st = rt.status or {}
+        if not held or "server-hold" not in ((st.get("agent") or {}).get("capabilities") or []):
+            return
+        cfg = (rt.config or {}).get("config") or {}
+        urltest = {s["name"] for s in cfg.get("sections", []) if (s.get("options") or {}).get("proxy_config_type") == "urltest"}
+        holding = {x.get("section") for x in st.get("switched") or [] if x.get("hold")}
+        now, changed = time.time(), False
+        for rule in held:
+            if rule not in urltest or rule in holding or rule in self.pinned(rt) or now < rt.hold_after.get(rule, 0):
+                continue
+            rt.hold_after[rule] = now + sites.HOLD_RETRY
             own = list((((rt.sites or {}).get("rules") or {}).get(rule) or {}).get("sites") or {})
-            site = (own or names or ["www.gstatic.com"])[0]
-            self._background(rt, self.switch_server(rt, rule, site, f"{tag} timed out {len(seen)} times in {sites.ERRORS_SECONDS // 60} min"))
+            try:
+                r = await rt.agent.call("server-switch", rule, "hold", payload={
+                    "url": f"https://{(own or [sites.HOLD_SITE])[0]}/", "avoid": self._avoid_tags(rt, rule)}, timeout=60)
+                changed = changed or bool(r.get("held") or r.get("switched"))
+            except AgentError as e:
+                log.info("router %s: %s not held: %s", rt.id, rule, e.message)
+        if changed:
+            rt.wake.set()
 
     async def switch_server(self, rt: RouterRuntime, rule: str, site: str, why: str) -> dict | None:
         """The router tests each server of the rule with the site and moves the
@@ -627,8 +732,12 @@ class Hub:
         if "server-switch" not in (((rt.status or {}).get("agent") or {}).get("capabilities") or []):
             return None
         rt.switch_after[rule] = now + sites.SWITCH_PAUSE
+        payload = {"url": f"https://{site}/", "lease": sites.SWITCH_LEASE}
+        if "server-hold" in (((rt.status or {}).get("agent") or {}).get("capabilities") or []):
+            # a held rule stays on the new server; neither goes to a bad one
+            payload.update(avoid=self._avoid_tags(rt, rule), **({"lease": 0} if rule in self.hold_list(rt.id) else {}))
         try:
-            r = await rt.agent.call("server-switch", rule, payload={"url": f"https://{site}/", "lease": sites.SWITCH_LEASE}, timeout=60)
+            r = await rt.agent.call("server-switch", rule, payload=payload, timeout=60)
         except AgentError as e:
             log.info("router %s: %s not switched (%s): %s", rt.id, rule, why, e.message)
             return None
@@ -1493,6 +1602,9 @@ class Hub:
         # never the servers of keys moved away from for their traffic limit
         if avoided := self._avoided_links(rid):
             status = dict(status, rows=[r for r in status.get("rows") or [] if usage.norm(r.get("link") or "") not in avoided])
+        # nor bad servers (their real connections failed in bursts: bad_burst)
+        if bad := self.bad_servers(rid):
+            status = dict(status, rows=[r for r in status.get("rows") or [] if podkop.server_key(r.get("link") or "") not in bad])
         # each server's key (a subscription, or a single link added as a key), for rules that take only
         # some keys; ids of keys removed since don't count, so a rule whose keys are all gone takes every key's servers again
         keys, rk = self.db.keys(rid), self.db.rule_keys(rid)

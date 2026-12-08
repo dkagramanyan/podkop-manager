@@ -749,3 +749,83 @@ def test_a_rule_is_green_only_while_its_sites_answer(tmp_path):
     finally:
         srv.should_exit = True
         t.join(timeout=10)
+
+
+def test_hold_switch_overlap_warnings_switch_counts_and_collapsed_log_lines(tmp_path):
+    """1.67: a rule's "Keep the server while it works" switch, its warnings
+    about repeated and misplaced domains, the switches card, and repeated log
+    lines shown once with ×N."""
+    from playwright.sync_api import sync_playwright
+
+    class Holding(OnlineAgent):
+        config = {"sections": [
+            {"name": "settings", "type": "settings", "anonymous": False, "options": {}},
+            {"name": "ai", "type": "section", "anonymous": False, "options": {
+                "connection_type": "proxy", "proxy_config_type": "urltest", "urltest_proxy_links": ["vless://u@a.example:443#A"],
+                "user_domain_list_type": "text", "user_domains_text": "stripe.com\nclaude.ai"}},
+            {"name": "main", "type": "section", "anonymous": False, "options": {
+                "connection_type": "proxy", "proxy_config_type": "urltest", "urltest_proxy_links": ["vless://u@b.example:443#B"],
+                "user_domain_list_type": "text", "user_domains_text": "js.stripe.com\nwandb.ai\nwandb.ai",
+                "user_subnet_list_type": "dynamic", "user_subnets": ["perplexity.ai", "10.0.0.0/8"]}}]}
+        held = []
+
+        async def call(self, name, *args, payload=None, **kwargs):
+            if name == "status":
+                st = await super().call(name, *args, payload=payload, **kwargs)
+                st["agent"]["capabilities"] = st["agent"]["capabilities"] + ["server-switch", "server-hold"]
+                st["switched"] = [{"section": s, "server": f"{s}-1-out", "hold": True} for s in self.held]
+                st.pop("safe_mode")
+                return st
+            if name == "server-switch":
+                if args[1:] == ("hold",):
+                    type(self).held = [*self.held, args[0]]
+                return {"section": args[0], "held": True, "to": f"{args[0]}-1-out"}
+            return await super().call(name, *args, payload=payload, **kwargs)
+
+    class HHub(Hub):
+        def _start_router(self, row):
+            rt = super()._start_router(row)
+            rt.agent = Holding()
+            return rt
+
+    db = DB(tmp_path / "m.db")
+    db.add_router("home", "192.0.2.1", 22, "ssh-ed25519 AAAA host")
+    db.add_switch(1, "main", "main-1-out", "main-2-out", "urltest")
+    line = "Tue Dec  8 15:18:0{} 2026 daemon.err sing-box[1]: ERROR[0000] [{} 5.0s] connection: open connection to x.example:443 using outbound/direct[direct-out]: lookup x.example: empty result"
+    for i in range(5):
+        db.add_log(1, line.format(i, 100 + i), "sing-box", "error")
+    db.add_log(1, "Tue Dec  8 15:19:00 2026 daemon.info podkop-agent: other", "agent", "info")
+    srv, t, base = _serve(HHub(db, tmp_path / "id_ed25519", ROOT), db)
+    try:
+        with sync_playwright() as p:
+            try:
+                browser = p.chromium.launch()
+            except Exception as e:  # noqa: BLE001
+                pytest.skip(f"no Chromium for Playwright: {str(e).splitlines()[0]}")
+            page = browser.new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+            page.goto(f"{base}/login")
+            page.fill("#user", "admin")
+            page.fill("#pw", "secret-pass")
+            page.click("button[type=submit]")
+            page.wait_for_selector("#side a")
+            page.goto(f"{base}/#/r/1/rules/main")
+            page.wait_for_selector("text=Listed twice: wandb.ai.")
+            page.wait_for_selector("text=js.stripe.com is already caught by rule 1 (ai)")
+            page.wait_for_selector("text=Your subnets has a name (perplexity.ai)")
+            page.click("text=Keep the server while it works")
+            page.wait_for_selector("text=main keeps its server while it works")
+            assert db.get_setting("hold:1") == ["main"] and Holding.held == ["main"]
+            assert db.draft(1) is None                     # saved at once, not a change of the settings
+            page.goto(f"{base}/#/r/1/reliability")
+            page.wait_for_selector("text=Server switches")
+            assert "Kept while it works" in page.locator("[aria-label='Server switches']").inner_text()
+            page.goto(f"{base}/#/r/1/logs")
+            page.wait_for_selector("text=×5")
+            assert page.locator(".logline").count() == 2
+            assert errors == [], errors
+            browser.close()
+    finally:
+        srv.should_exit = True
+        t.join(timeout=10)

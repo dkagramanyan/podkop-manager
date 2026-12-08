@@ -70,7 +70,7 @@ export async function viewReliability(main, id) {
   let enabled, automatic, interval, cooldown, save, reset, settingsNote;
   let query = "", source = "all", kind = "all";
   let heal = null, healDraft = null, healSaving = false, ipv6Saving = false, dnsSaving = false;
-  let sites = null, siteDraft = null, siteSaving = false;
+  let sites = null, siteDraft = null, siteSaving = false, switches = null;
   const opened = new Set();
   const endpoint = `/api/routers/${id}/reliability`;
   const table = (headers, rows) => h("div", { class: "scroll-x" }, h("table", {},
@@ -88,10 +88,11 @@ export async function viewReliability(main, id) {
     extra ? h("span", { class: "small muted" }, extra) : null), h("div", { class: "health-detail-body stack" }, body));
   const load = async () => {
     const token = ++request;
-    const [next, nextHeal, nextSites] = await Promise.all([api("GET", `${endpoint}?hours=${hours}`),
-      api("GET", `/api/routers/${id}/heal`).catch(() => null), api("GET", `/api/routers/${id}/site-checks`).catch(() => null)]);
+    const [next, nextHeal, nextSites, nextSwitches] = await Promise.all([api("GET", `${endpoint}?hours=${hours}`),
+      api("GET", `/api/routers/${id}/heal`).catch(() => null), api("GET", `/api/routers/${id}/site-checks`).catch(() => null),
+      api("GET", `/api/routers/${id}/switches`).catch(() => null)]);
     if (left || token !== request) return;
-    data = next; heal = nextHeal; sites = nextSites; draw();
+    data = next; heal = nextHeal; sites = nextSites; switches = nextSwitches; draw();
   };
   const markDirty = () => { dirty = true; syncSettings(); };
   const syncSettings = () => {
@@ -429,6 +430,7 @@ export async function viewReliability(main, id) {
     const kids = [...content.children];         // the head, the verdict, then the checks' cards
     kids[1].after(tabs);
     if (tab !== "checks") for (const k of kids.slice(2)) k.remove();
+    else if (switches?.rules?.length) tabs.after(switchesCard());
     put(page, content, tab === "checks" ? null : [siteCard(), healCard(), ipv6Card(), dnsCard(),
       h("section", { class: "card pad stack" }, disclose("settings", "Monitoring and recovery settings", settingsForm)),
       h("section", { class: "card pad stack" }, disclose("kuma", "Uptime Kuma integration", [
@@ -449,6 +451,13 @@ export async function viewReliability(main, id) {
       [...page.querySelectorAll("details")].find(el => el.dataset.healthKey === focusKey)?.querySelector("summary")?.focus({ preventScroll: true });
     }
   };
+  // how often each URLTest rule's traffic went to another server (1.67): every switch closes its connections
+  const switchesCard = () => h("section", { class: "card pad stack", "aria-label": "Server switches" },
+    h("h2", {}, "Server switches"),
+    h("p", { class: "small muted" }, "Each switch closes the rule's open connections (calls drop, downloads restart). "
+      + "A rule with “Keep the server while it works” on (on its page) switches only when its sites stop opening."),
+    table(["Rule", "Last 24 hours", "Last 7 days", "Server choice"], switches.rules.map((r) => [r.rule, String(r.day), String(r.week),
+      r.held ? "Kept while it works" : "Fastest by URLTest"])));
   put(main, page);
   await load();
   const reload = routerId => {

@@ -364,6 +364,18 @@ def tag_links(config: dict) -> dict:
     return out
 
 
+# a server of a rule, the way podkop names it: main-4-out, main-fallback-1-out
+SERVER_TAG = re.compile(r"\w+-(?:fallback-)?\d+-out")
+
+
+def server_key(link: str) -> str:
+    """One server, however its link is written: without its name (#...) and
+    without the fingerprint the manager may change (fix_fingerprint)."""
+    base, _, query = link.split("#", 1)[0].partition("?")
+    params = sorted(x for x in query.split("&") if x and not x.startswith("fp="))
+    return base + ("?" + "&".join(params) if params else "")
+
+
 def tag_names(config: dict) -> dict:
     """sing-box outbound tag -> server name, the way podkop names outbounds."""
     out = {tag: link_name(link) for tag, (_, link) in tag_links(config).items()}
@@ -765,7 +777,9 @@ LOG_SOURCES = ("podkop", "sing-box", "engine", "agent", "vpn")
 # failed reverse lookups (PTR in in-addr.arpa / ip6.arpa): devices ask them by themselves (Apple's
 # Bonjour asks lb._dns-sd._udp.<its network>) and some zones never answer; nothing breaks, so they
 # are "noise", which Logs hides unless asked
-_NOISE = re.compile(r"exchanges? failed .*\.(?:in-addr|ip6)\.arpa\.? IN PTR\b")
+_NOISE = re.compile(r"exchanges? failed .*\.(?:in-addr|ip6)\.arpa\.? IN PTR\b"
+                    # a VPN rule's tunnel is down (VPN switched off): its outbound and DNS have no interface
+                    r"|: route ip\+net : no such network interface")
 
 
 class RequestLogContext:

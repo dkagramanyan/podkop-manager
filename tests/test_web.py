@@ -47,6 +47,12 @@ class FakeHub:
     _avoided_links = Hub._avoided_links
     sub_links = Hub.sub_links
     agent_tried = Hub.agent_tried
+    hold_list = Hub.hold_list
+    keep_holds = Hub.keep_holds
+    pinned = staticmethod(Hub.pinned)
+    _avoid_tags = Hub._avoid_tags
+    bad_servers = Hub.bad_servers
+    forgive = Hub.forgive
 
     def local_probe_missing(self):
         return "sing-box not found"

@@ -93,6 +93,12 @@ CREATE INDEX IF NOT EXISTS key_usage_t ON key_usage (t);
 CREATE INDEX IF NOT EXISTS traffic_hour ON traffic (hour);
 CREATE INDEX IF NOT EXISTS checks_t ON connection_checks (t);
 CREATE INDEX IF NOT EXISTS observations_t ON observations (t);
+-- 1.67: each time a rule's traffic went to another server
+CREATE TABLE IF NOT EXISTS switches (
+  id INTEGER PRIMARY KEY, router_id INTEGER NOT NULL, t REAL NOT NULL, rule TEXT NOT NULL,
+  from_tag TEXT NOT NULL, to_tag TEXT NOT NULL, kind TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS switches_router_t ON switches (router_id, t);
 """
 
 KEY_FIELDS = {"label", "limit_source", "limit_gb", "period", "reset_time", "action", "threshold",
@@ -223,14 +229,14 @@ class DB:
     def _delete_router(self, rid: int) -> None:
         self.x("DELETE FROM key_usage WHERE key_id IN (SELECT id FROM keys WHERE router_id = ?)", rid)
         for table in ("events", "logs", "versions", "probe_runs", "drafts", "auto_rules", "keys", "traffic",
-                      "connection_checks", "incidents", "observations"):
+                      "connection_checks", "incidents", "observations", "switches"):
             self.x(f"DELETE FROM {table} WHERE router_id = ?", rid)
         self.x("DELETE FROM probe_settings WHERE router_id = ?", rid)
         # the hub's per-router settings, so a router that gets this id later starts clean
         for name in ("traffic", "avoid", "moved", "lists_to_rules", "countries_to_rules", "rules_base", "imported",
                      "rule_keys", "rule_keys_base", "rule_links", "rule_links_base", "keys_synced",
                      "reliability", "server_health", "kuma_token", "heal_probe", "entry_ips",
-                     "router_pending", "pending_version", "last_undone", "watch"):
+                     "router_pending", "pending_version", "last_undone", "watch", "hold", "bad_servers"):
             self.x("DELETE FROM settings WHERE key = ?", f"{name}:{rid}")
         self.x("DELETE FROM routers WHERE id = ?", rid)
 
@@ -248,6 +254,16 @@ class DB:
     def add_log(self, rid: int, line: str, source: str = "", level: str = "info") -> None:
         self.x("INSERT INTO logs (router_id, t, line, source, level) VALUES (?, ?, ?, ?, ?)",
                rid, time.time(), line, source, level)
+
+    def add_switch(self, rid: int, rule: str, from_tag: str, to_tag: str, kind: str, t: float | None = None) -> None:
+        """kind: urltest (podkop's own choice moved) or moved (the manager moved the rule)."""
+        self.x("INSERT INTO switches (router_id, t, rule, from_tag, to_tag, kind) VALUES (?, ?, ?, ?, ?, ?)",
+               rid, time.time() if t is None else t, rule, from_tag, to_tag, kind)
+
+    def switch_counts(self, rid: int, since: float) -> dict:
+        """rule -> switches since then."""
+        return {r["rule"]: r["n"] for r in self.q(
+            "SELECT rule, count(*) AS n FROM switches WHERE router_id = ? AND t >= ? GROUP BY rule", rid, since)}
 
     def logs(self, rid: int, q: str = "", limit: int = 500, sources: list[str] | None = None,
              levels: list[str] | None = None, since: float | None = None, until: float | None = None) -> list[dict]:
@@ -274,7 +290,7 @@ class DB:
         self.x("DELETE FROM events WHERE t < ?", now - event_days * 86400)
         self.x("DELETE FROM key_usage WHERE t < ?", now - 60 * 86400)
         self.x("DELETE FROM traffic WHERE hour < ?", now - 60 * 86400)
-        for table in ("connection_checks", "observations"):
+        for table in ("connection_checks", "observations", "switches"):
             self.x(f"DELETE FROM {table} WHERE t < ?", now - 14 * 86400)
         self.x("DELETE FROM incidents WHERE last < ?", now - 14 * 86400)
         # each version holds a whole config and each probe run all its rows: keep the newest

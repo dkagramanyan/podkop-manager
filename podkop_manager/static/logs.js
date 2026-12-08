@@ -11,7 +11,9 @@ export const LOG_LEVELS = { all: ["debug", "info", "warn", "error"], warn: ["war
 
 export async function viewLogs(main, id) {
   // noise: failed reverse lookups devices ask by themselves (see _NOISE in podkop.py), hidden unless asked
-  const f = { q: "", sources: new Set(), level: "all", noise: false, follow: true, buffer: null };
+  // from, to: a time range (datetime-local values) instead of the newest lines
+  const f = { q: "", sources: new Set(), level: "all", noise: false, follow: true, buffer: null, from: "", to: "" };
+  const secs = (v) => (v ? new Date(v).getTime() / 1000 : null);
   const levels = () => [...LOG_LEVELS[f.level], ...(f.noise ? ["noise"] : [])];
   const box = h("div", { class: "logbox", tabindex: "0", "aria-label": "Log lines" });
   const lines = h("div", { class: "loglines" });
@@ -36,23 +38,54 @@ export async function viewLogs(main, id) {
     h("section", { class: "card clip", "aria-label": "Log lines" }, box, foot));
   put(main, page);
 
-  const lineEl = (r) => h("div", { class: `logline ${r.level === "error" || r.level === "warn" ? r.level : ""}` },
-    h("span", {}, r.time || (r.t ? new Date(r.t * 1000).toLocaleTimeString([], { hourCycle: "h23" }) : "")),
-    h("span", {}, r.source || "–"), h("span", {}, r.level), h("span", {}, r.msg));
+  // a line and the same message repeated right after it (ids, durations, ports and numbers aside) are one row: ×N
+  const today = new Date().toDateString();
+  const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hourCycle: "h23" });
+  const stamp = (r) => {
+    if (!r.t) return r.time || "";
+    const d = new Date(r.t * 1000);
+    return d.toDateString() === today ? (r.time || clock(r.t)) : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${r.time || clock(r.t)}`;
+  };
+  const key = (r) => `${r.source}|${r.level}|${String(r.msg || "").replace(/^\[\d+ [\d.]+m?s\] /, "").replace(/\d+/g, "#")}`;
+  const lineEl = (g) => {
+    const r = g.last;
+    const el = h("div", { class: `logline ${r.level === "error" || r.level === "warn" ? r.level : ""}` },
+      h("span", { title: g.n > 1 ? `first ${stamp(g.first)}, last ${stamp(r)}` : null }, stamp(r)),
+      h("span", {}, r.source || "–"), h("span", {}, r.level),
+      h("span", {}, g.n > 1 ? h("span", { class: "pill", style: "margin-right: 8px", title: `${g.n} lines like this one in a row, since ${stamp(g.first)}` }, `×${g.n}`) : null, r.msg));
+    el.group = g;
+    return el;
+  };
+  const groups = (rows) => {
+    const out = [];
+    for (const r of rows) {
+      const last = out[out.length - 1];
+      if (last && last.key === key(r)) { last.n += 1; last.last = r; } else out.push({ key: key(r), n: 1, first: r, last: r });
+    }
+    return out;
+  };
   const matches = (r) => (!f.sources.size || f.sources.has(r.source))
     && levels().includes(r.level)
     && (!f.q || r.line.toLowerCase().includes(f.q.toLowerCase()));
   const toBottom = () => { box.scrollTop = box.scrollHeight; };
 
   const fill = (rows) => {
-    put(lines, rows.length ? rows.map(lineEl) : h("p", { class: "empty" }, f.q || f.sources.size || f.level !== "all"
+    lines.classList.toggle("dated", rows.some((r) => r.t && new Date(r.t * 1000).toDateString() !== today));
+    put(lines, rows.length ? groups(rows).map(lineEl) : h("p", { class: "empty" }, f.q || f.sources.size || f.level !== "all" || f.from || f.to
       ? "No line matches these filters." : "No lines stored yet. New lines arrive while the router is connected."));
     toBottom();
+  };
+  const query = () => {
+    const qs = new URLSearchParams({ q: f.q, source: [...f.sources].join(","), level: levels().join(",") });
+    if (f.from) qs.set("since", String(secs(f.from)));
+    if (f.to) qs.set("until", String(secs(f.to)));
+    return qs;
   };
   let asked = 0;
   const load = async () => {
     const mine = ++asked;       // a slower, older answer must not replace a newer one
-    const qs = new URLSearchParams({ limit: "1000", q: f.q, source: [...f.sources].join(","), level: levels().join(",") });
+    const qs = query();
+    qs.set("limit", f.from || f.to ? "5000" : "1000");
     try {
       const rows = await api("GET", `/api/routers/${id}/logs?${qs}`);
       if (mine === asked) fill(rows);
@@ -61,7 +94,8 @@ export async function viewLogs(main, id) {
 
   const drawFoot = () => put(foot,
     f.buffer ? h("span", {}, `The router's own log buffer, read at ${hhmm(new Date(f.buffer * 1000))}. Filters apply to stored lines.`)
-      : h("span", {}, "Newest at the bottom"),
+      : f.from || f.to ? h("span", {}, `Stored lines ${f.from ? `from ${f.from.replace("T", " ")}` : ""}${f.to ? ` to ${f.to.replace("T", " ")}` : " to now"} (up to 5000)`)
+        : h("span", {}, "Newest at the bottom; repeated lines in a row are shown once with ×N"),
     f.buffer ? h("button", { type: "button", class: "link-btn", onclick: () => { f.buffer = null; drawAll(); load(); } }, "Back to stored lines")
       : h("span", { class: `live${f.follow && S.live ? " on" : ""}` }, h("span", { class: "dot sm" }),
         f.follow ? (S.live ? "following" : "reconnecting") : "paused"));
@@ -83,13 +117,25 @@ export async function viewLogs(main, id) {
         } }, label))),
     seg([["all", "All"], ["warn", "Warnings"], ["error", "Errors"]], f.level, (v) => { f.level = v; drawTools(); load(); },
       { label: "Level", disabled: !!f.buffer }),
-    h("label", { class: "check inline", title: "Failed reverse lookups (in-addr.arpa) that devices ask by themselves: nothing breaks" },
+    // a time range of the stored lines (this server's clock)
+    h("span", { class: "row", style: "gap: 6px" },
+      h("label", { for: "log-from", class: "xs muted" }, "From"),
+      h("input", { type: "datetime-local", class: "input", id: "log-from", value: f.from, disabled: !!f.buffer, style: "width: auto",
+        onchange: (e) => { f.from = e.target.value; drawAll(); load(); } }),
+      h("label", { for: "log-to", class: "xs muted" }, "to"),
+      h("input", { type: "datetime-local", class: "input", id: "log-to", value: f.to, disabled: !!f.buffer, style: "width: auto",
+        onchange: (e) => { f.to = e.target.value; drawAll(); load(); } }),
+      f.from || f.to ? h("button", { type: "button", class: "link-btn", onclick: () => { f.from = f.to = ""; drawAll(); load(); } }, "Newest") : null),
+    h("label", { class: "check inline", title: "Failed reverse lookups (in-addr.arpa) that devices ask by themselves, and errors of a VPN rule while its tunnel is down: nothing else breaks" },
       h("input", { type: "checkbox", checked: f.noise, disabled: !!f.buffer, onchange: (e) => { f.noise = e.target.checked; load(); } }),
       "Show unimportant lines"),
     h("div", { class: "row", style: "margin-left: auto; gap: 12px" },
       h("label", { class: "check inline" }, h("input", { type: "checkbox", checked: f.follow, onchange: (e) => {
         f.follow = e.target.checked; drawFoot(); if (f.follow) toBottom();
       } }), "Follow live"),
+      h("a", { class: "btn sm", href: `/api/routers/${id}/logs.txt?${query()}`, download: "",
+        onclick: (e) => { e.currentTarget.href = `/api/routers/${id}/logs.txt?${query()}`; }, title: "The stored lines these filters show (and the time range), up to 20000, as a text file" },
+        "Download"),
       h("button", { type: "button", class: "btn sm", onclick: async (e) => {
         const b = e.currentTarget; b.disabled = true;
         try {
@@ -104,9 +150,16 @@ export async function viewLogs(main, id) {
   await load();
   S.view = {
     onLog: (m) => {
-      if (m.router_id !== id || f.buffer || !matches(m)) return;
+      if (m.router_id !== id || f.buffer || f.to || !matches(m)) return;
       if (lines.firstChild && lines.firstChild.classList.contains("empty")) lines.firstChild.remove();
-      lines.append(lineEl(m));
+      const last = lines.lastChild && lines.lastChild.group;
+      if (last && last.key === key(m)) {          // the same message again: its row counts it
+        last.n += 1; last.last = m;
+        lines.lastChild.replaceWith(lineEl(last));
+        if (f.follow) toBottom();
+        return;
+      }
+      lines.append(lineEl(groups([m])[0]));
       if (lines.childNodes.length > 3000) lines.firstChild.remove();
       if (f.follow) toBottom();
     },

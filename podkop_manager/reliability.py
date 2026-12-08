@@ -45,7 +45,7 @@ def classify(message: str, code: int = 0) -> str | None:
         return "dns"
     if any(x in s for x in ("timeout", "timed out", "deadline exceeded", "connection reset",
                             "connection refused", "connection lost", "stream aborted", "download stopped",
-                            "protocol error", "tls:", "100% packet loss")):
+                            "protocol error", "tls:", "100% packet loss", ": eof")):
         return "transport"
     return None
 

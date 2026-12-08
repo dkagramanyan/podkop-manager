@@ -82,7 +82,7 @@ def test_agent_refuses_during_an_apply_and_bad_requests(tmp_path):
 def test_agent_lists_the_command():
     text = AGENT.read_text()
     assert "site-check)    cmd_site_check ;;" in text
-    assert text.count('"server-watch","site-check","server-switch"]') == 2      # (needs reliability.sh's Clash API calls)
+    assert text.count('"server-watch","site-check","server-switch","server-hold"]') == 2      # (needs reliability.sh's Clash API calls)
     assert text.count('"server-watch","site-check"]') == 1
     assert "server-switch) cmd_server_switch" in text
 
