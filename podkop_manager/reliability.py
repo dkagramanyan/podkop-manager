@@ -200,3 +200,33 @@ def rank(row: dict, profile: str) -> tuple:
     if profile == "interactive":
         return penalty, number("p90", number("median", 1e9)), number("median", 1e9)
     return penalty, number("median", 1e9)
+
+
+def log_summary(rows: list[dict], names: dict, switches: dict, hour: int = 3600) -> dict:
+    """What a stretch of stored log lines says, as counts: each server's
+    failures (all, UDP of them, per hour), DNS timeouts and the hour with the
+    most failures. rows: stored lines {t, line}; names: tag -> server name;
+    switches: rule -> times podkop's URLTest moved it."""
+    from . import podkop       # (podkop imports this module)
+    servers, dns, hours = {}, {}, {}
+    for r in rows:
+        line = r["line"]
+        if "provider DNS does not answer" in line or "dns: exchange" in line and "timeout" in line:
+            h = int(r["t"] // hour * hour)
+            dns[h] = dns.get(h, 0) + 1
+            continue
+        obs = log_observation(line)
+        if not obs or obs["kind"] != "transport" or not podkop.SERVER_TAG.fullmatch(obs["scope"]):
+            continue
+        h = int(r["t"] // hour * hour)
+        s = servers.setdefault(obs["scope"], {"tag": obs["scope"], "name": names.get(obs["scope"], obs["scope"]),
+                                              "failures": 0, "udp": 0, "hours": {}})
+        s["failures"] += 1
+        s["udp"] += "listen packet" in line
+        s["hours"][h] = s["hours"].get(h, 0) + 1
+        hours[h] = hours.get(h, 0) + 1
+    worst = max(hours.items(), key=lambda x: x[1]) if hours else None
+    return {"servers": sorted(servers.values(), key=lambda x: -x["failures"]),
+            "switches": dict(sorted(switches.items(), key=lambda x: -x[1])),
+            "dns_timeouts": sum(dns.values()), "dns_hours": dns,
+            "worst_hour": {"t": worst[0], "failures": worst[1]} if worst else None}

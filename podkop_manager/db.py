@@ -125,6 +125,8 @@ COLUMNS = [
     ("versions", "due", "REAL"),                 # a change scheduled for this time
     ("configs", "router", "TEXT NOT NULL DEFAULT '{}'"),             # 1.58.0: kill switch, Protected, self-heal off, probe
     ("versions", "base_config", "TEXT"),         # ... and the router's settings it was made on
+    ("probe_settings", "schedule2", "TEXT NOT NULL DEFAULT ''"),      # 1.68.0: a second run, in the evening
+    ("probe_settings", "last_run_day2", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -425,7 +427,7 @@ class DB:
         self.x("INSERT OR IGNORE INTO probe_settings (router_id) VALUES (?)", rid)
         for k, v in fields.items():
             assert k in {"keys", "options", "schedule", "auto_apply", "main_section", "youtube_section",
-                         "last_run_day", "fix_fingerprint", "test_from"}
+                         "last_run_day", "fix_fingerprint", "test_from", "schedule2", "last_run_day2"}
             self.x(f"UPDATE probe_settings SET {k} = ? WHERE router_id = ?",
                    json.dumps(v) if k in ("keys", "options") else v, rid)
 

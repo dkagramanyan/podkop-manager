@@ -26,6 +26,7 @@ class FakeRouter:
     local_probe = None
     probe_cache = None
     online = True
+    recent_bad: dict = {}
 
     def snapshot(self):
         return {"id": self.id, "draft": self.draft}

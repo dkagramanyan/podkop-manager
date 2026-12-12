@@ -779,7 +779,9 @@ LOG_SOURCES = ("podkop", "sing-box", "engine", "agent", "vpn")
 # are "noise", which Logs hides unless asked
 _NOISE = re.compile(r"exchanges? failed .*\.(?:in-addr|ip6)\.arpa\.? IN PTR\b"
                     # a VPN rule's tunnel is down (VPN switched off): its outbound and DNS have no interface
-                    r"|: route ip\+net : no such network interface")
+                    r"|: route ip\+net : no such network interface"
+                    # proxy auto-discovery that devices try in every network (wpad.<their domain>)
+                    r"|open connection to wpad\.[^\s:]*:\d+ using outbound/direct\[direct-out\]: lookup wpad\.")
 
 
 class RequestLogContext:

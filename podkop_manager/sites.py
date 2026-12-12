@@ -38,6 +38,14 @@ COMMUNITY = {
 
 NAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 
+# well-known sites: when a rule lists one of these domains, it is checked with
+# this site (its first domain is often a CDN name without a website: akamaihd.net)
+KNOWN = {"google.com": "www.google.com", "youtube.com": "www.youtube.com", "instagram.com": "www.instagram.com",
+         "facebook.com": "www.facebook.com", "apple.com": "www.apple.com", "chatgpt.com": "chatgpt.com",
+         "openai.com": "chatgpt.com", "claude.ai": "claude.ai", "anthropic.com": "www.anthropic.com",
+         "github.com": "github.com", "x.com": "x.com", "telegram.org": "web.telegram.org", "netflix.com": "www.netflix.com"}
+SKIP_AFTER = 2           # rounds in which an auto-picked site alone failed (other rules on its server opened theirs)
+
 # curl's exit codes, as words
 CURL = {7: "connection failed", 28: "no answer in 10 s", 35: "TLS failed", 52: "empty answer", 56: "connection dropped",
         60: "certificate not trusted", 6: "no address from the router's DNS"}
@@ -62,6 +70,12 @@ BAD_BURSTS = 2           # bursts (ERRORS in ERRORS_SECONDS to 2 destinations) .
 BAD_WINDOW = 86400       # ... within a day
 BAD_DAYS = 7             # kept out of the nightly pick and of moves for this long
 LINE_TAGS = 3            # this many servers failing at once: the line, not the servers
+UDP = "(udp)"            # the destination of a failed UDP relay (sing-box names none): the server itself
+RECENT = 1800            # s a server that failed in a burst is not chosen again for its rule
+DEGRADED_BURSTS = 3      # bursts on a rule's servers ...
+DEGRADED_SPAN = 600      # ... spread over at least this long (within DEGRADED_WINDOW): one alert
+DEGRADED_WINDOW = 1800
+DEGRADED_QUIET = 3600    # s before the same rule is reported again
 
 
 def is_fake(ip: str) -> bool:
@@ -120,11 +134,24 @@ def _covered(name: str, domains: list[str]) -> bool:
     return any(name == d or name.endswith("." + d) for d in domains)
 
 
-def picks(config: dict, chosen: dict[str, list[str]]) -> dict[str, dict]:
+def _site_like(name: str) -> bool:
+    """A name that is likely a website: example.com or www.example.com (not cdn.x.example.net)."""
+    return name.count(".") == 1 or name.startswith("www.")
+
+
+def candidates(own: list[str]) -> list[str]:
+    """A rule's own domains in the order they are tried as its site: the
+    well-known sites first, then names like example.com, then the rest."""
+    known = [KNOWN[d] for d in own if d in KNOWN]
+    return list(dict.fromkeys(known + [d for d in own if _site_like(d)] + own))
+
+
+def picks(config: dict, chosen: dict[str, list[str]], skip: dict[str, set] | None = None) -> dict[str, dict]:
     """{rule: {domains, auto}} for the proxy and VPN rules: the sites given for
-    the rule, or its first own domain (one an earlier rule does not catch
-    first), or its community list's site. No sites: nothing to check."""
-    out, earlier = {}, []
+    the rule, or its own domain that looks most like a website (one an earlier
+    rule does not catch first, not in skip[rule]), or its community list's
+    site. No sites: nothing to check."""
+    out, earlier, skip = {}, [], skip or {}
     for s in config.get("sections", []):
         if s.get("type") != "section":
             continue
@@ -134,9 +161,11 @@ def picks(config: dict, chosen: dict[str, list[str]]) -> dict[str, dict]:
             if s["name"] in chosen:
                 out[s["name"]] = {"domains": chosen[s["name"]], "auto": False}
             else:
-                auto = [d for d in own if not _covered(d, earlier)]
+                auto = [d for d in candidates(own) if not _covered(d, earlier)]
                 for lst in _as_list(o.get("community_lists")):
                     auto += COMMUNITY.get(lst, [])
+                left = [d for d in auto if d not in skip.get(s["name"], ())]
+                auto = left or auto
                 out[s["name"]] = {"domains": list(dict.fromkeys(auto))[:AUTO], "auto": True}
         earlier += own
     return out
@@ -151,8 +180,10 @@ def site_result(r: dict) -> dict:
         return {"ok": False, "text": f"the router's DNS gave its real address {ip}: it goes around podkop"}
     if r.get("exit") == 0:
         return {"ok": True, "text": f"HTTP {code}, {r.get('seconds', 0):.1f} s"}
+    if r.get("exit") == 60:     # the site's certificate is for other names: the site, not the server
+        return {"ok": False, "text": CURL[60], "site": True}
     # (through podkop: another server may open it)
-    return {"ok": False, "text": CURL.get(r.get("exit"), f"curl error {r.get('exit')}"), "server": True}
+    return {"ok": False, "text": CURL.get(r.get("exit"), f"curl error {r.get('exit')}"), "server": True, "exit": r.get("exit")}
 
 
 def verdict(domains: list[str], answers: dict) -> dict:
@@ -163,8 +194,40 @@ def verdict(domains: list[str], answers: dict) -> dict:
     sites = {d: site_result(answers[d]) for d in domains if d in answers}
     if not sites:
         return {"state": "none", "text": "sites not checked", "sites": {}}
+    return _state(sites)
+
+
+def _state(sites: dict) -> dict:
     bad = [d for d, x in sites.items() if not x["ok"]]
+    if bad and all(sites[d].get("site") for d in bad) and len(bad) == len(sites):
+        return {"state": "none", "text": "; ".join(f"{d}: {sites[d]['text']}" for d in bad)
+                + ": the site itself, not the connection", "sites": sites}
+    bad = [d for d in bad if not sites[d].get("site")]
     if not bad:
-        return {"state": "ok", "text": "working: " + ", ".join(sites), "sites": sites}
+        return {"state": "ok", "text": "working: " + ", ".join(d for d, x in sites.items() if x["ok"]), "sites": sites}
     text = "; ".join(f"{d}: {sites[d]['text']}" for d in bad)
     return {"state": "bad" if len(bad) == len(sites) else "warn", "text": text, "sites": sites}
+
+
+def blame(rules: dict[str, dict], servers: dict[str, str], vpn: set | frozenset = frozenset()) -> dict[str, dict]:
+    """Rules sharing a server (segments that send their traffic through main's
+    group): a site that failed while another rule on the same server opened
+    its site in the same round failed by itself, not because of the server.
+    Those sites are marked site (not server) and the rules' states recomputed.
+    A VPN rule (vpn) has no server to compare with: a TLS failure there came
+    back through its tunnel, so the site answered, badly.
+    servers: rule -> the server (sing-box tag) its traffic uses now."""
+    working = {servers[r] for r, v in rules.items() if r in servers and any(x["ok"] for x in v["sites"].values())}
+    out = {}
+    for rule, v in rules.items():
+        if rule in servers and servers[rule] in working:
+            why, hit = " (other rules on this server work)", lambda x: True
+        elif rule in vpn:
+            why, hit = "", lambda x: x.get("exit") == 35
+        else:
+            out[rule] = v
+            continue
+        marked = {d: (dict(x, site=True, server=False, text=x["text"] + why)
+                      if not x["ok"] and x.get("server") and hit(x) else x) for d, x in v["sites"].items()}
+        out[rule] = {k: x for k, x in v.items() if k not in ("state", "text", "sites")} | _state(marked)
+    return out

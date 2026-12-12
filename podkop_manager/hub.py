@@ -151,6 +151,11 @@ class RouterRuntime:
         self.sites: dict = {}                       # the last site check: {t, interval, rules: {rule: verdict}} or {error, t}
         self.site_wake = asyncio.Event()            # its settings changed: check now
         self.site_fails: dict[str, int] = {}        # rule -> site checks in a row in which none of its sites opened
+        self.recent_bad: dict[str, float] = {}      # sing-box tag -> its last burst of errors
+        self.rule_bursts: dict[str, list] = {}      # rule -> [(time, tag)] bursts on its servers
+        self.degraded_at: dict[str, float] = {}     # rule -> its last group_degraded event
+        self.site_skip: dict[str, set] = {}         # rule -> auto-picked sites that failed by themselves (not tried again)
+        self.site_alone: dict[tuple, int] = {}      # (rule, site) -> rounds in a row it failed by itself
         self.server_errors: dict[str, list] = {}    # server -> times of its timeouts in sing-box's log, with the destination
         self.switch_after: dict[str, float] = {}    # rule -> no switch try before this time
         self.hold_after: dict[str, float] = {}      # rule -> no try to hold it again before this time
@@ -579,13 +584,22 @@ class Hub:
             rt.sites = {"unsupported": True}
             return
         cfg = self.cached_config(rt) or await self.config(rt.id)
-        chosen = sites.picks(cfg["config"], opts.get("domains") or {})
+        chosen = sites.picks(cfg["config"], opts.get("domains") or {}, rt.site_skip)
         domains = list(dict.fromkeys(d for p in chosen.values() for d in p["domains"]))
         answers = {}
         for i in range(0, len(domains), sites.MAX_DOMAINS):      # (the agent takes 64 at a time)
             answers.update(await rt.agent.call("site-check", payload={"domains": domains[i:i + sites.MAX_DOMAINS]}, timeout=180))
-        rt.sites = {"t": time.time(), "interval": opts["interval"],
-                    "rules": {rule: dict(sites.verdict(p["domains"], answers), auto=p["auto"]) for rule, p in chosen.items()}}
+        rules = {rule: dict(sites.verdict(p["domains"], answers), auto=p["auto"]) for rule, p in chosen.items()}
+        # a site that fails while other rules on the same server open theirs: the site's fault
+        vpn = {x["name"] for x in cfg["config"].get("sections", []) if (x.get("options") or {}).get("connection_type") == "vpn"}
+        rules = sites.blame(rules, reliability.selections(cfg["config"], rt.proxies), vpn)
+        for rule, v in rules.items():
+            for d, x in v["sites"].items():
+                alone = v["auto"] and not x["ok"] and x.get("site")
+                rt.site_alone[(rule, d)] = rt.site_alone.get((rule, d), 0) + 1 if alone else 0
+                if rt.site_alone[(rule, d)] >= sites.SKIP_AFTER:
+                    rt.site_skip.setdefault(rule, set()).add(d)
+        rt.sites = {"t": time.time(), "interval": opts["interval"], "rules": rules}
         self.publish({"type": "router", "router": rt.snapshot()})
         # none of a rule's sites opened through podkop, twice in a row, while another rule's
         # did (or it is the only rule checked): another of its servers. (A DNS answer that
@@ -613,11 +627,18 @@ class Hub:
                 or not any(x in msg for x in sites.SERVER_ERRORS):
             return
         now, host = time.time(), obs.get("destination", "").rsplit(":", 1)[0]
+        # "listen packet connection": the server could not carry UDP (QUIC) at all
+        if not host and "listen packet" in msg:
+            host = sites.UDP
         seen = [x for x in rt.server_errors.get(tag, []) if now - x[0] < sites.ERRORS_SECONDS] + [(now, host)]
         rt.server_errors[tag] = seen
-        if len(seen) < sites.ERRORS or len({h for _, h in seen}) < 2:
+        hosts = {h for _, h in seen}
+        # a bad server fails every destination; UDP failing alone is the server too (TCP checks pass then)
+        if len(seen) < sites.ERRORS or (len(hosts) < 2 and hosts != {sites.UDP}):
             return
         rt.server_errors.pop(tag, None)
+        rt.recent_bad[tag] = now
+        self._degraded(rt, tag, now)
         # several servers fail at once: the provider's line or the router, not the servers
         failing = [t for t, v in rt.server_errors.items() if v and now - v[-1][0] < sites.ERRORS_SECONDS]
         if len(failing) + 1 < sites.LINE_TAGS:
@@ -632,6 +653,21 @@ class Hub:
         own = list((((rt.sites or {}).get("rules") or {}).get(rule) or {}).get("sites") or {})
         site = (own or names or [sites.HOLD_SITE])[0]
         self._background(rt, self.switch_server(rt, rule, site, f"{tag} failed {len(seen)} times in {sites.ERRORS_SECONDS // 60} min"))
+
+    def _degraded(self, rt: RouterRuntime, tag: str, now: float) -> None:
+        """A rule whose servers keep failing in bursts (an evening when the
+        servers are busy): one event for DEGRADED_SPAN of trouble, not one per switch."""
+        rule = podkop.tag_links((rt.config or {}).get("config") or {}).get(tag, ("", ""))[0]
+        if not rule:
+            return
+        seen = [x for x in rt.rule_bursts.get(rule, []) if now - x[0] < sites.DEGRADED_WINDOW] + [(now, tag)]
+        rt.rule_bursts[rule] = seen
+        if (len(seen) >= sites.DEGRADED_BURSTS and now - seen[0][0] >= sites.DEGRADED_SPAN
+                and now - rt.degraded_at.get(rule, 0) >= sites.DEGRADED_QUIET):
+            rt.degraded_at[rule] = now
+            names = podkop.tag_names((rt.config or {}).get("config") or {})
+            self._event(rt, "group_degraded", {"section": rule, "bursts": len(seen), "minutes": round((now - seen[0][0]) / 60),
+                                               "servers": sorted({names.get(t, t) for _, t in seen})})
 
     # --- bad servers (1.67): kept out of the nightly pick and of moves for a while -------------
     def bad_burst(self, rt: RouterRuntime, tag: str, now: float | None = None) -> None:
@@ -668,10 +704,11 @@ class Hub:
         return True
 
     def _avoid_tags(self, rt: RouterRuntime, rule: str) -> list:
-        """The rule's servers (sing-box tags) that are kept out now."""
-        bad = self.bad_servers(rt.id)
+        """The rule's servers (sing-box tags) that are kept out now: bad ones,
+        and those that failed in a burst within RECENT (no quick way back)."""
+        bad, now = self.bad_servers(rt.id), time.time()
         return sorted(t for t, (r, link) in podkop.tag_links((rt.config or {}).get("config") or {}).items()
-                      if r == rule and podkop.server_key(link) in bad)
+                      if r == rule and (podkop.server_key(link) in bad or now - rt.recent_bad.get(t, 0) < sites.RECENT))
 
     # --- switches (1.67): counted per rule -----------------------------------------------------
     @staticmethod
@@ -2247,11 +2284,16 @@ class Hub:
                     log.exception("nightly probe of router %s", rid)
 
     async def _maybe_nightly(self, rid: int, now: dt.datetime) -> None:
-        """Starts the router's nightly probe within an hour after its time."""
+        """Starts the router's nightly probe, and its evening one (1.68: the
+        servers are busiest then), within an hour after each time."""
+        for field, last in (("schedule", "last_run_day"), ("schedule2", "last_run_day2")):
+            await self._maybe_probe_at(rid, now, field, last)
+
+    async def _maybe_probe_at(self, rid: int, now: dt.datetime, field: str, last_field: str) -> None:
         if rid not in self.routers:
             return
         ps = self.db.probe_settings(rid)
-        sched = (ps.get("schedule") or "").strip()
+        sched = (ps.get(field) or "").strip()
         if not sched:
             return
         try:
@@ -2264,7 +2306,7 @@ class Hub:
         if now < due:
             due -= dt.timedelta(days=1)     # 23:30's hour goes on after midnight
         day = due.strftime("%Y-%m-%d")
-        if ps.get("last_run_day") == day:
+        if ps.get(last_field) == day:
             return
         late = (now - due).total_seconds()
         if late < 3600:
@@ -2275,11 +2317,11 @@ class Hub:
                 if e.code in ("unreachable", "timeout", "busy") and late < 3600 - 60:
                     return
                 self._event(self.routers[rid], "probe_not_started", {"message": e.message})
-            self.db.set_probe_settings(rid, last_run_day=day)
+            self.db.set_probe_settings(rid, **{last_field: day})
         elif late < 3600 + 120 and not self.routers[rid].online:
             # the hour passed with the router away (not: the manager was started later in the day)
             self._event(self.routers[rid], "probe_not_started", {"message": "the router was away for the hour after its time"})
-            self.db.set_probe_settings(rid, last_run_day=day)
+            self.db.set_probe_settings(rid, **{last_field: day})
 
     async def _backup_loop(self) -> None:
         """A copy of everything in the data folder once a day (backup.KEEP kept)."""

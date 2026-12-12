@@ -337,12 +337,13 @@ export function nightlyProbeCard(id) {
       out.push(last.state !== "done" ? `Last nightly run ${day}: ${last.state}.`
         : last.version_id ? `Last nightly run ${day} applied as #${last.version_id}.` : `Last nightly run ${day} finished, not applied.`);
     }
-    if (ps.schedule) {
-      const [hh, mm] = ps.schedule.split(":").map(Number);
+    const next = [ps.schedule, ps.schedule2].filter(Boolean).map((s) => {
+      const [hh, mm] = s.split(":").map(Number);
       const t = new Date(); t.setHours(hh, mm, 0, 0);
       if (t <= new Date()) t.setDate(t.getDate() + 1);
-      out.push(`Next run in ${duration((t - new Date()) / 1000)}.`);
-    }
+      return t;
+    }).sort((a, b) => a - b)[0];
+    if (next) out.push(`Next run in ${duration((next - new Date()) / 1000)}.`);
     return out.join(" ");
   };
   const draw = () => {
@@ -373,14 +374,17 @@ export function nightlyProbeCard(id) {
     put(card,
       h("div", { class: "row", style: "justify-content: space-between" },
         h("div", { class: "col", style: "gap: 2px" }, h("h2", { id: "u-probe" }, "Nightly probe"),
-          h("span", { class: "small muted" }, `${probe.schedule ? `Every night at ${probe.schedule}${probe.auto_apply ? ", applies the result by itself" : ", the result waits for you"}` : "Off"}. `
+          h("span", { class: "small muted" }, `${probe.schedule || probe.schedule2 ? `Every day at ${[probe.schedule, probe.schedule2].filter(Boolean).join(" and ")}${probe.auto_apply ? ", applies the result by itself" : ", the result waits for you"}` : "Off"}. `
             + "One run tests your keys' servers for every rule that takes links from the probe. Saved right away."),
           when() ? h("span", { class: "small muted" }, when()) : null),
         h("button", { type: "button", class: "btn", onclick: run }, icon("probe", 14), "Run now")),
       h("div", { class: "form-grid" },
         h("label", { class: "lbl", for: "probe-sched" }, "Every night at"),
         h("div", { class: "ctl" }, h("input", { id: "probe-sched", type: "time", class: "input mid num", style: "width: 110px", value: probe.schedule || "",
-          onchange: (e) => save({ schedule: e.target.value }) }), h("span", { class: "help" }, "Empty: off"))),
+          onchange: (e) => save({ schedule: e.target.value }) }), h("span", { class: "help" }, "Empty: off")),
+        h("label", { class: "lbl", for: "probe-sched2" }, "And in the evening at"),
+        h("div", { class: "ctl" }, h("input", { id: "probe-sched2", type: "time", class: "input mid num", style: "width: 110px", value: probe.schedule2 || "",
+          onchange: (e) => save({ schedule2: e.target.value }) }), h("span", { class: "help" }, "Servers are busiest in the evening. Empty: off"))),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!probe.auto_apply, onchange: (e) => save({ auto_apply: e.target.checked }) }),
         h("span", {}, "Apply the result by itself")),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!probe.fix_fingerprint, onchange: (e) => save({ fix_fingerprint: e.target.checked }) }),

@@ -98,7 +98,9 @@ def test_agent_lists_server_hold():
     from test_sites import AGENT
     text = AGENT.read_text()
     assert text.count('"site-check","server-switch","server-hold"]') == 2
-    assert 'AGENT_VERSION="0.36.0"' in text
+    import re
+    v = tuple(map(int, re.search(r'AGENT_VERSION="(\d+)\.(\d+)\.(\d+)"', text).groups()))
+    assert v >= (0, 36, 0)
 
 
 # --- manager: holds --------------------------------------------------------------------------
