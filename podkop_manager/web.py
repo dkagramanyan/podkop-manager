@@ -442,6 +442,20 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
             r["time"], r["msg"] = p["time"], p["msg"]
         return rows
 
+    @app.get("/api/routers/{rid}/logs/summary", dependencies=[api])
+    async def logs_summary(rid: int, since: float | None = None, until: float | None = None):
+        """Counts from the stored warnings and errors between since and until
+        (default: the last 24 hours): failures per server and hour, URLTest
+        switches per rule, DNS timeouts."""
+        rt = router_or_404(rid)
+        until = until if until is not None else time.time()
+        since = since if since is not None else until - 86400
+        rows = db.logs(rid, "", 100000, levels=["warn", "error"], since=since, until=until, first=True)
+        switches = {r["rule"]: r["n"] for r in db.q("SELECT rule, count(*) AS n FROM switches WHERE router_id = ? "
+                                                    "AND t >= ? AND t <= ? AND kind = 'urltest' GROUP BY rule", rid, since, until)}
+        names = podkop.tag_names(((rt.config or {}).get("config")) or {})
+        return dict(reliability.log_summary(rows, names, switches), since=since, until=until, lines=len(rows))
+
     @app.get("/api/routers/{rid}/logs.txt", dependencies=[api])
     async def logs_text(rid: int, q: str = "", source: str = "", level: str = "",
                         since: float | None = None, until: float | None = None):
@@ -631,8 +645,8 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
         rt = router_or_404(rid)
         opts = db.get_setting(f"site_checks:{rid}", sites.DEFAULTS)
         cfg = hub.cached_config(rt) or await hub.config(rid)
-        return {"settings": opts, "rules": sites.picks(cfg["config"], opts["domains"]),
-                "auto": sites.picks(cfg["config"], {}), "latest": rt.sites,
+        return {"settings": opts, "rules": sites.picks(cfg["config"], opts["domains"], getattr(rt, "site_skip", None)),
+                "auto": sites.picks(cfg["config"], {}, getattr(rt, "site_skip", None)), "latest": rt.sites,
                 "supported": "site-check" in (((rt.status or {}).get("agent") or {}).get("capabilities") or [])}
 
     @app.put("/api/routers/{rid}/site-checks", dependencies=[api])
@@ -959,11 +973,12 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
             if not isinstance(body["options"], list) or len(body["options"]) > 50:
                 raise HTTPException(400, "options must be a list of podkop-probe options")
             fields["options"] = [str(o) for o in body["options"]]
-        if "schedule" in body:
-            s = str(body["schedule"]).strip()
-            if s and not _hhmm(s):
-                raise HTTPException(400, "time must be HH:MM")
-            fields["schedule"] = s
+        for k in ("schedule", "schedule2"):
+            if k in body:
+                s = str(body[k]).strip()
+                if s and not _hhmm(s):
+                    raise HTTPException(400, "time must be HH:MM")
+                fields[k] = s
         if "auto_apply" in body:
             fields["auto_apply"] = 1 if body["auto_apply"] else 0
         if "fix_fingerprint" in body:

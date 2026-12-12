@@ -12,7 +12,7 @@
 # $SSH_ORIGINAL_COMMAND, requests come as JSON on stdin, answers go as JSON to
 # stdout: {"v":1,"ok":true,"data":...} or {"v":1,"ok":false,"error":{...}}.
 
-AGENT_VERSION="0.36.0"
+AGENT_VERSION="0.37.0"
 PROTO=1
 ETC=/etc/podkop-agent
 RUN=/tmp/podkop-agent
@@ -293,9 +293,10 @@ static_json() {
     --arg sb "$(printf '%s\n' "$_sv" | awk 'NR == 1 { print $3 }')" \
     --arg feat "$(printf '%s\n' "$_sv" | sed -n 's/^Features:[[:space:]]*//p')" \
     --arg eng "$(printf '%s\n' "$_sv" | grep -q 'tools.decode-link' && echo 1)" \
+    --arg rev "$(printf '%s\n' "$_sv" | sed -n '1s/.*-pdk-r\([0-9][0-9]*\).*/\1/p')" \
     --arg pb "$([ -x "$PROBE" ] && sed -n 's/^VERSION="\(.*\)"/\1/p' "$PROBE")" \
     '{model: $model, os: $os, podkop: $pk, singbox: $sb, features: ($feat | split(",") | map(select(. != ""))),
-      engine: ($eng == "1"), probe: $pb}' > "$_sj.t" && mv "$_sj.t" "$_sj"
+      engine: ($eng == "1"), engine_rev: ($rev | tonumber? // null), probe: $pb}' > "$_sj.t" && mv "$_sj.t" "$_sj"
   cat "$_sj"
 }
 
@@ -360,7 +361,7 @@ restart_podkop() {
   logger -t podkop-agent "$1"
   # strict sections: their domains answer NXDOMAIN while podkop is away
   # (podkop's stop restarts dnsmasq, which then reads the file)
-  if command -v guard_dns_on >/dev/null 2>&1 && guard_wanted; then guard_build; guard_dns_on norestart; fi
+  if command -v guard_dns_on >/dev/null 2>&1 && guard_wanted; then guard_build; guard_res_on; guard_dns_on norestart; fi
   # 9>&-: podkop must not inherit (and keep holding) the apply lock
   /etc/init.d/podkop restart >/dev/null 2>&1 9>&-
 }
@@ -464,7 +465,7 @@ hot_apply() {
       rm -f "$_hb" "$_hb.s" "$_hb.base" "$_hb.err"; echo "invalid self-heal state"; return 1
     fi
   fi
-  if ! { jq "$HEALTH_JQ" "$_hb" > "$_hb.i" && mv "$_hb.i" "$_hb"; }; then
+  if ! { health_add "$_hb" "$_hb.i" && mv "$_hb.i" "$_hb"; }; then
     rm -f "$_hb" "$_hb.i" "$_hb.base" "$_hb.err"; echo "could not add gRPC pings and connection preservation"; return 1
   fi
   if [ -s "$VPN_DIR/allow" ]; then
@@ -528,7 +529,38 @@ hot_apply() {
 #   gRPC pings still detect dead transports; changing exits must not abort
 #   healthy uploads, signups and streams.
 HEALTH_JQ='(.outbounds[]? | select(.type == "urltest")) += {interrupt_exist_connections: false}
+  | (.outbounds[]? | select(.type == "urltest")) |= del(.urls, .udp_test)
   | (.outbounds[]? | select(.transport.type == "grpc") | .transport) |= ({idle_timeout: "15s", ping_timeout: "15s"} + .)'
+# podkop-engine (1.68): two more options of its URLTest groups, by its release
+# (they carry no feature name):
+# - r24 urls: a second test URL; a server is down only when both fail (one lost
+#   test no longer sends a rule to its fallback and back within a second)
+# - r31 udp_test: the servers' UDP is tested too (a DNS question through each);
+#   a server whose TCP works and UDP does not no longer carries QUIC, calls, games
+URLTEST_URL2=https://cp.cloudflare.com/generate_204
+# (only on groups that test plain connectivity: a youtube group's own URL stays alone,
+# or a server where only YouTube is blocked would pass on the second URL)
+HEALTH_URLS_JQ='(.outbounds[]? | select(.type == "urltest" and ((.url // "") as $x | $x == ""
+    or $x == "https://www.gstatic.com/generate_204" or $x == "http://www.gstatic.com/generate_204" or $x == $u2)))
+  |= (.urls = ([(.url // "https://www.gstatic.com/generate_204"), $u2] | unique))'
+HEALTH_UDP_JQ='(.outbounds[]? | select(.type == "urltest")) += {udp_test: ["1.1.1.1:53", "8.8.8.8:53"]}'
+health_prog() {
+  _hr=$(static_json | jq -r '.engine_rev // 0' 2>/dev/null)
+  case "$_hr" in ""|*[!0-9]*) _hr=0 ;; esac
+  printf '%s' "$HEALTH_JQ"
+  [ "$_hr" -lt 24 ] || printf '\n  | %s' "$HEALTH_URLS_JQ"
+  [ "$_hr" -lt 31 ] || printf '\n  | %s' "$HEALTH_UDP_JQ"
+}
+# health_add <in> <out>: the options above into a sing-box config; an engine
+# that refuses the newer two gets the first ones alone (checked only then)
+health_add() {
+  _hp=$(health_prog)
+  jq --arg u2 "$URLTEST_URL2" "$_hp" "$1" > "$2" 2>/dev/null || return 1
+  [ "$_hp" = "$HEALTH_JQ" ] && return 0
+  sing-box check -c "$2" >/dev/null 2>&1 && return 0
+  logger -t podkop-agent "sing-box refused the URLTest groups' second URL or UDP test: left out"
+  jq "$HEALTH_JQ" "$1" > "$2" 2>/dev/null
+}
 
 # health_on: sing-box's config gets them and sing-box reloads in place
 # ("reloaded" on stdout); nothing is written when they're there already, and
@@ -541,7 +573,7 @@ health_on() {
   if command -v heal_filter >/dev/null 2>&1; then
     heal_filter "$_ic" "$RUN/health.in" 2>/dev/null || cp "$_ic" "$RUN/health.in"
   else cp "$_ic" "$RUN/health.in"; fi
-  jq "$HEALTH_JQ" "$RUN/health.in" > "$RUN/health.json" 2>/dev/null || { rm -f "$RUN/health.json" "$RUN/health.in"; return 0; }
+  health_add "$RUN/health.in" "$RUN/health.json" || { rm -f "$RUN/health.json" "$RUN/health.in"; return 0; }
   rm -f "$RUN/health.in"
   if ! { vpn_filter "$RUN/health.json" "$RUN/health.vpn" && mv "$RUN/health.vpn" "$RUN/health.json"; }; then
     rm -f "$RUN/health.json" "$RUN/health.vpn"; return 0
@@ -817,6 +849,7 @@ protected_json() {
 # VPN rule's device list are additions of ours that leave the rule as it is.
 PROTECT_JQ='
 def norm: del(.interrupt_exist_connections)
+  | if .type == "urltest" then del(.urls, .udp_test) else . end
   | if (.transport.type? // "") == "grpc" then .transport |= del(.idle_timeout, .ping_timeout) else . end
   | if .type == "selector" then .outbounds |= map(select(endswith("-strict-out") | not)) else . end;
 def view($c): {

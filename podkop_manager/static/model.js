@@ -199,6 +199,7 @@ export const EVENT_TEXT = {
   server_down: (d) => `${d.section}: watched server ${d.name || d.server} does not answer (3 tests in a row)`,
   server_up: (d) => `${d.section}: watched server ${d.name} answers again${d.down_for ? ` after ${Math.round(d.down_for / 60)} min` : ""}`,
   server_switched: (d) => `${d.section}: ${d.from_name || d.from} ${d.reason === "test" ? "failed podkop's test" : `did not open ${d.site}`}; switched to ${d.to_name || d.to}${d.held ? ", held there" : ` for ${Math.round((d.lease || 1800) / 60)} min`}`,
+  group_degraded: (d) => `${d.section}: its servers keep failing real connections (${d.bursts} bursts in ${d.minutes} min: ${(d.servers || []).join(", ")})`,
   server_bad: (d) => `${d.rule}: ${d.server} failed real connections twice in a day; kept out of the nightly pick and of moves for 7 days`,
   server_switch_ended: (d) => `${d.section}: back to automatic choice${d.reason === "time" ? "" : d.reason === "asked" ? " (asked)" : " (its servers were reloaded)"}`,
   watched: (d) => (d.servers ? `${plural(d.servers, "server")} watched` : "No server watched"),
@@ -259,7 +260,7 @@ export const EVENT_DOT = {
   heal_probe_failed: "bad", heal_no_probe: "warn", stale_probe_not_used: "warn",
   agent_upgraded: "ok", agent_upgrade_failed: "bad", scheduled: "accent", schedule_failed: "bad",
   pinned: "accent", pin_cleared: "accent", pin_restored: "accent",
-  server_down: "bad", server_up: "ok", server_switched: "warn", server_switch_ended: "accent", server_bad: "warn",
+  server_down: "bad", server_up: "ok", server_switched: "warn", server_switch_ended: "accent", server_bad: "warn", group_degraded: "warn",
 };
 
 export function serverName(section, tag) {

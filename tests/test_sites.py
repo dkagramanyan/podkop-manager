@@ -109,7 +109,7 @@ def test_picks_take_the_rules_own_sites_first():
     # chatgpt.com is caught by main first; the comment and the subnet are no sites
     assert p["chatgpt"]["domains"] == ["openai.com"]
     assert p["youtube"]["domains"] == ["www.youtube.com"]
-    assert p["netflix"]["domains"] == ["netflix.com"]         # its first domain only
+    assert p["netflix"]["domains"] == ["www.netflix.com"]     # a well-known site, one only
     assert p["vpn_1"]["domains"] == ["git.corp.example"]
     assert p["subnets"]["domains"] == []
     p = sites.picks(CONFIG, {"netflix": ["www.netflix.com"], "subnets": ["one.example"]})
@@ -129,6 +129,62 @@ def test_verdicts():
     assert sites.verdict(["a.com", "b.com"], {"a.com": ok})["state"] == "ok"
     assert sites.verdict([], {})["state"] == "none"
     assert sites.verdict(["a.com"], {"a.com": dict(ok, ip="", exit=6)})["text"].startswith("a.com: no address")
+
+
+def test_candidates_prefer_websites_over_cdn_names():
+    own = ["akamaihd.net", "cdn.fbsbx.example", "atmeta.com", "instagram.com", "facebook.com"]
+    assert sites.candidates(own)[:3] == ["www.instagram.com", "www.facebook.com", "akamaihd.net"]
+    assert sites.candidates(["humb.apple.com", "rum.x.example", "chatgpt.com"])[0] == "chatgpt.com"
+    assert sites.candidates(["static.cloudflareinsights.com", "eesti.ee", "www.emta.ee"])[:2] == ["eesti.ee", "www.emta.ee"]
+    cfg = {"sections": [{"name": "bank", "type": "section", "options": {
+        "connection_type": "proxy", "user_domains_text": "ameria.am\nameriabank.am"}}]}
+    assert sites.picks(cfg, {})["bank"]["domains"] == ["ameria.am"]
+    assert sites.picks(cfg, {}, {"bank": {"ameria.am"}})["bank"]["domains"] == ["ameriabank.am"]
+    # nothing left: the skipped one again rather than nothing
+    assert sites.picks(cfg, {}, {"bank": {"ameria.am", "ameriabank.am"}})["bank"]["domains"] == ["ameria.am"]
+
+
+def test_blame_puts_a_lone_failure_on_the_site():
+    ok = {"ip": "198.18.0.1", "exit": 0, "code": 200, "seconds": 0.3}
+    slow = dict(ok, exit=28, code=0)
+    rules = {"google": sites.verdict(["0emm.com"], {"0emm.com": slow}),
+             "github": sites.verdict(["github.com"], {"github.com": ok}),
+             "yt": sites.verdict(["www.youtube.com"], {"www.youtube.com": slow}),
+             "corp": sites.verdict(["corp.example"], {"corp.example": dict(ok, exit=35, code=0)}),
+             "corp2": sites.verdict(["c2.example"], {"c2.example": slow})}
+    out = sites.blame(rules, {"google": "main-3-out", "github": "main-3-out", "yt": "youtube-1-out"}, {"corp", "corp2"})
+    assert out["google"]["state"] == "none" and "the site itself" in out["google"]["text"]
+    assert not out["google"]["sites"]["0emm.com"]["server"]
+    assert out["yt"]["state"] == "bad"           # alone on its server: maybe the server
+    assert out["corp"]["state"] == "none"        # a TLS answer through the VPN tunnel
+    assert out["corp2"]["state"] == "bad"        # a timeout through the tunnel: maybe the tunnel
+    # a certificate for other names is the site, wherever it is
+    assert sites.verdict(["a.com"], {"a.com": dict(ok, exit=60, code=0)})["state"] == "none"
+
+
+def test_an_auto_site_that_fails_alone_twice_is_replaced(tmp_path):
+    from test_heal import _hub
+    cfg = {"sections": [
+        {"name": "google", "type": "section", "options": {"connection_type": "proxy", "user_domains_text": "0emm.com\n1e100.net"}},
+        {"name": "github", "type": "section", "options": {"connection_type": "proxy", "user_domains_text": "github.com"}}]}
+    db, hub, rt, rid = _hub(tmp_path, cfg)
+    ok = {"ip": "198.18.0.1", "exit": 0, "code": 200, "seconds": 0.3}
+
+    class A:
+        calls = []
+
+        async def call(self, name, *args, payload=None, timeout=60):
+            self.calls.append(payload["domains"])
+            return {d: (dict(ok, exit=35, code=0) if d == "0emm.com" else ok) for d in payload["domains"]}
+    rt.agent, rt.online = A(), True
+    rt.config, rt.checked = {"config": cfg, "fingerprint": "fp"}, 9e18
+    rt.status = {"fingerprint": "fp", "agent": {"capabilities": ["site-check"]}}
+    rt.proxies = {"groups": [{"name": "google-out", "now": "main-3-out"}, {"name": "github-out", "now": "main-3-out"}]}
+    hub.publish = lambda m: None
+    for _ in range(3):
+        asyncio.run(hub.check_sites(rt, sites.DEFAULTS))
+    assert [c[0] for c in A.calls] == ["0emm.com", "0emm.com", "1e100.net"]
+    assert rt.sites["rules"]["google"]["state"] == "ok" and not rt.site_fails.get("google")
 
 
 def test_settings():
@@ -177,7 +233,8 @@ def test_hub_checks_each_rules_sites_and_old_agents_stay_unchecked(tmp_path):
     assert len(rt.agent.calls) == 2 and len(sent) == len(set(sent)) == 75     # 64 a call, each site once
     rules = rt.sites["rules"]
     assert rules["youtube"]["state"] == "ok"
-    assert rules["chatgpt"]["state"] == "warn" and "openai.com: no answer" in rules["chatgpt"]["text"]
+    # oaistatic.com opened through the same server: openai.com failed by itself
+    assert rules["chatgpt"]["state"] == "ok" and rules["chatgpt"]["sites"]["openai.com"]["site"]
     assert rules["r1"]["state"] == "none"            # (this agent answers for none of its sites)
     assert rules["main"]["state"] == "bad" and "goes around podkop" in rules["main"]["text"]
     assert rules["subnets"]["state"] == "ok"          # s70 answered; s68, s69 had no answer
@@ -432,3 +489,43 @@ def test_back_to_automatic_ends_a_switch(tmp_path, monkeypatch):
         assert c.post("/api/routers/1/pin", headers=H, json={"section": "main", "server": "auto"}).status_code == 200
         assert c.post("/api/routers/1/pin", headers=H, json={"section": "yt", "server": "auto"}).status_code == 200
         assert A.calls == [("server-switch", ("main", "auto")), ("pin", ("yt", "auto"))]
+
+
+def test_udp_failures_alone_move_the_rule_and_keep_the_server_out(tmp_path):
+    db, hub, rt = _switch_hub(tmp_path, {})
+    line = ("[1 13.0s] connection: listen packet connection using  using outbound/urltest[main-urltest-out]: "
+            "outbound/vless[main-3-out]: context deadline exceeded | request outbound=main-urltest-out")
+    from podkop_manager import podkop, reliability
+    rt.config = {"config": {"sections": URLTEST["sections"]}, "fingerprint": "fp"}
+
+    async def go(n):
+        for _ in range(n):
+            hub._server_error(rt, reliability.log_observation(line))
+        await asyncio.sleep(0)
+    asyncio.run(go(2))
+    assert not rt.agent.calls
+    asyncio.run(go(1))              # 3 UDP failures in 5 minutes: the server, though no site is named
+    assert [c[0] for c in rt.agent.calls] == ["server-switch"]
+    cfg = {"sections": [dict(URLTEST["sections"][0], options=dict(URLTEST["sections"][0]["options"],
+           urltest_proxy_links=["vless://a@one.example:443#One", "vless://b@two.example:443#Two", "vless://c@three.example:443#Three"]))]}
+    rt.config = {"config": cfg, "fingerprint": "fp"}
+    assert set(podkop.tag_links(cfg)) >= {"main-3-out"}
+    assert hub._avoid_tags(rt, "main") == ["main-3-out"]      # not chosen again for a while
+
+
+
+def test_a_rule_whose_servers_keep_failing_is_reported_once(tmp_path, monkeypatch):
+    import time as t
+    db, hub, rt = _switch_hub(tmp_path, {})
+    cfg = {"sections": [dict(URLTEST["sections"][0], options=dict(URLTEST["sections"][0]["options"],
+           urltest_proxy_links=["vless://a@one.example:443#One", "vless://b@two.example:443#Two"]))]}
+    rt.config = {"config": cfg, "fingerprint": "fp"}
+    events = []
+    hub._event = lambda rt, e, d: events.append((e, d))
+    now = [1_000_000.0]
+    monkeypatch.setattr(t, "time", lambda: now[0])
+    for i in range(4):
+        hub._degraded(rt, f"main-{1 + i % 2}-out", now[0])
+        now[0] += 300
+    assert [e for e, _ in events] == ["group_degraded"]          # the 3rd burst, 10 minutes after the 1st
+    assert events[0][1]["section"] == "main" and events[0][1]["servers"] == ["One", "Two"] and events[0][1]["minutes"] == 10

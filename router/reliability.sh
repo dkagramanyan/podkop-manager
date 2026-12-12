@@ -351,8 +351,14 @@ strict_filter() {
 #   within a second of sing-box going away (the daemon follows ubus events).
 # A device with its own DNS (DoH in a browser) is not caught by the dnsmasq
 # part; the subnet part catches it when the destination is in a list.
+# - the addresses the rules' own domains resolve to: a second table, loaded
+#   like the dnsmasq file, only while podkop is down or starting. These are
+#   often shared CDN addresses (Cloudflare): blocked at all times they cut
+#   other sites that go direct (1.68: cyberleninka.ru on a kill-switch rule's
+#   address).
 
 GUARD_TABLE=podkop_agent_guard
+GUARD_RTABLE=podkop_agent_guard_r     # the resolved addresses, while podkop is down
 GUARD_DNS=podkop-agent-strict.conf
 GUARD_LIST_AGE=1440     # minutes: remote and community lists are fetched again after a day
 GUARD_RESOLVE_AGE=60    # minutes: the strict sections' own domains are resolved again after an hour
@@ -545,7 +551,7 @@ guard_build_locked() {
     echo "delete table inet $GUARD_TABLE"
     echo "table inet $GUARD_TABLE {"
     echo "  set strict4 { type ipv4_addr; flags interval; auto-merge;"
-    _ge=$(cat "$RUN/guard/subnets" "$RUN/guard/resolved" 2>/dev/null | guard_ip4 | sort -u | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+    _ge=$(guard_ip4 < "$RUN/guard/subnets" | sort -u | tr '\n' ',' | sed 's/,$//; s/,/, /g')
     [ -n "$_ge" ] && printf '    elements = { %s }\n' "$_ge"
     echo "  }"
     echo "  chain forward { type filter hook forward priority -5; policy accept;"
@@ -556,6 +562,24 @@ guard_build_locked() {
     echo "  }"
     echo "}"
   } > "$RUN/guard/nft.conf"
+  _ge=$(cat "$RUN/guard/resolved" 2>/dev/null | guard_ip4 | sort -u | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+  if [ -n "$_ge" ]; then
+    {
+      echo "table inet $GUARD_RTABLE"
+      echo "delete table inet $GUARD_RTABLE"
+      echo "table inet $GUARD_RTABLE {"
+      echo "  set resolved4 { type ipv4_addr; flags interval; auto-merge;"
+      printf '    elements = { %s }\n' "$_ge"
+      echo "  }"
+      echo "  chain forward { type filter hook forward priority -5; policy accept;"
+      echo "    iifname { $_gi } ip daddr @resolved4 meta l4proto tcp counter reject with tcp reset"
+      echo "    iifname { $_gi } ip daddr @resolved4 counter reject"
+      echo "  }"
+      echo "}"
+    } > "$RUN/guard/res.conf"
+  else
+    : > "$RUN/guard/res.conf"
+  fi
   printf '%s' "$_gk" > "$RUN/guard/key"
   rm -f "$RUN/guard/nft.applied"
   guard_boot_save "$_gc" "$_gs"
@@ -580,7 +604,8 @@ guard_boot_save() {
       [ -s "$_bf" ] || return 0
     done < "$RUN/guard/want"
   fi
-  { cp "$RUN/guard/nft.conf" "$ETC/guard.nft.t" && mv "$ETC/guard.nft.t" "$ETC/guard.nft" &&
+  # (both tables: podkop is down after a boot; the daemon lifts the resolved ones once it runs)
+  { cat "$RUN/guard/nft.conf" "$RUN/guard/res.conf" > "$ETC/guard.nft.t" 2>/dev/null && mv "$ETC/guard.nft.t" "$ETC/guard.nft" &&
     cp "$RUN/guard/dnsmasq.conf" "$ETC/guard.dnsmasq.t" && mv "$ETC/guard.dnsmasq.t" "$ETC/guard.dnsmasq" &&
     printf '%s' "$_bk" > "$ETC/guard.key"; } 2>/dev/null ||
     logger -t podkop-agent "strict guard: could not keep a copy for the next boot"
@@ -639,6 +664,21 @@ guard_calm() {
   _gu=$(cat "$RUN/guard/up" 2>/dev/null); [ -n "$_gu" ] || _gu=$_gn
   [ $((_gn - _gu)) -ge "$GUARD_HOLD" ]
 }
+# guard_res_on / guard_res_off: the resolved addresses' table in / out
+# (no dnsmasq restart: cheap, but it follows the dnsmasq file's timing)
+guard_res_on() {
+  [ -s "$RUN/guard/res.conf" ] || { guard_res_off; return 0; }
+  _gr=$(md5sum < "$RUN/guard/res.conf" | cut -c 1-32)
+  [ "$(cat "$RUN/guard/res.applied" 2>/dev/null)" = "$_gr" ] && return 0
+  guard_nft -f "$RUN/guard/res.conf" && printf '%s' "$_gr" > "$RUN/guard/res.applied"
+}
+guard_res_off() {
+  # (once after a boot too: the boot copy loads it, and this RAM has no record of that)
+  [ -f "$RUN/guard/res.applied" ] || [ ! -f "$RUN/guard/res.seen" ] || return 0
+  touch "$RUN/guard/res.seen"
+  if guard_nft list table inet "$GUARD_RTABLE" >/dev/null; then guard_nft delete table inet "$GUARD_RTABLE"; fi
+  rm -f "$RUN/guard/res.applied"
+}
 guard_dns_off() {
   _gf="$(guard_dnsmasq_dir)/$GUARD_DNS"
   [ -f "$_gf" ] || return 0
@@ -652,14 +692,14 @@ guard_sync() {
   if ! guard_wanted; then
     # (no kill-switch rule any more: no copy for the next boot either)
     if [ ! -s "$ETC/strict" ] && [ -e "$ETC/guard.key" ]; then rm -f "$ETC/guard.nft" "$ETC/guard.dnsmasq" "$ETC/guard.key"; fi
-    guard_nft_sync; guard_dns_off; return 0
+    guard_nft_sync; guard_res_off; guard_dns_off; return 0
   fi
   guard_build || return 0
   guard_nft_sync
-  if [ -z "$(singbox_pid)" ] || [ "$(podkop_start_state)" = running ]; then rm -f "$RUN/guard/up"; guard_dns_on restart
+  if [ -z "$(singbox_pid)" ] || [ "$(podkop_start_state)" = running ]; then rm -f "$RUN/guard/up"; guard_res_on; guard_dns_on restart
   else
     [ -s "$RUN/guard/up" ] || printf '%s\n' "$(date +%s)" > "$RUN/guard/up"
-    if guard_calm; then guard_dns_off; fi
+    if guard_calm; then guard_res_off; guard_dns_off; fi
   fi
 }
 
@@ -674,9 +714,9 @@ guard_status() {
     --arg r "$(wc -l 2>/dev/null < "$RUN/guard/resolved" || echo 0)" \
     --arg nft "$([ -f "$RUN/guard/nft.applied" ] && echo 1)" --arg dns "$([ -f "$_gf" ] && echo 1)" \
     --arg blk "$([ -f "$RUN/guard/nft.applied" ] && guard_nft list table inet "$GUARD_TABLE" | sed -n 's/.*counter packets \([0-9]*\) .*/\1/p' | awk '{ n += $1 } END { print n + 0 }')" \
-    --arg off "$(guard_offload)" --arg boot "$([ -s "$ETC/guard.nft" ] && echo 1)" \
+    --arg off "$(guard_offload)" --arg boot "$([ -s "$ETC/guard.nft" ] && echo 1)" --arg ron "$([ -f "$RUN/guard/res.applied" ] && echo 1)" \
     '{domains: ($d | tonumber? // 0), subnets: ($s | tonumber? // 0), resolved: ($r | tonumber? // 0), nft: ($nft == "1"), dns: ($dns == "1"),
-      blocked: ($blk | tonumber? // null), offload: ($off == "1"), boot: ($boot == "1")}'
+      blocked: ($blk | tonumber? // null), offload: ($off == "1"), boot: ($boot == "1"), resolved_on: ($ron == "1")}'
 }
 
 # strict_enforce <proxies file> <sing-box config> [fingerprint]: each strict section's

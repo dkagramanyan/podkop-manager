@@ -338,7 +338,8 @@ guard_dnsmasq_dir() { printf '%s' "$D/dnsmasq.d"; }
 guard_dnsmasq_restart() { echo restart >> "$D/dnsmasq-restarts"; }
 guard_fetch() { echo "$1" >> "$D/fetched"; [ ! -f "$D/fetch-fails" ] && echo srs > "$2"; }
 guard_decompile() { printf '{"version":3,"rules":[{"domain_suffix":["youtube.com","ytimg.com"],"domain":["www.youtube.com"]},{"ip_cidr":["5.6.7.0/24"]}]}' > "$2"; }
-guard_nft() { echo "$*" >> "$D/nft"; case "$1" in -f) touch "$D/nft-table" ;; delete) rm -f "$D/nft-table" ;; list) [ -f "$D/nft-table" ] ;; esac; }
+guard_nft() { echo "$*" >> "$D/nft"; _t=nft-table; case "$*" in *res.conf|*_guard_r) _t=nft-rtable ;; esac
+  case "$1" in -f) touch "$D/$_t" ;; delete) rm -f "$D/$_t" ;; list) [ -f "$D/$_t" ] ;; esac; }
 resolve_host() { echo "$1" >> "$D/resolved-names"; case "$1" in netflix.com) echo 45.57.40.1 ;; fast.com) echo 45.57.40.2 ;; esac; }
 guard_resolve_start() {      # as the real one, but in the foreground
   if [ -s "$RUN/guard/own-domains" ] && { [ ! -f "$RUN/guard/resolved" ] || [ -z "$(find "$RUN/guard/resolved" -mmin -60)" ]; }; then
@@ -380,15 +381,19 @@ def test_strict_guard_blocks_the_rules_destinations_while_podkop_is_down(tmp_pat
     assert (g / "subnets").read_text().splitlines() == ["1.2.3.0/24", "5.6.7.0/24", "9.9.9.9"]
     assert (tmp_path / "fetched").read_text().strip().endswith("/youtube.srs")
     nft = (g / "nft.conf").read_text()
-    assert 'elements = { 1.2.3.0/24, 45.57.40.1, 45.57.40.2, 5.6.7.0/24, 9.9.9.9 }' in nft and 'iifname { "br-lan", "br-guest" } ip daddr @strict4' in nft
+    assert 'elements = { 1.2.3.0/24, 5.6.7.0/24, 9.9.9.9 }' in nft and 'iifname { "br-lan", "br-guest" } ip daddr @strict4' in nft
+    # the resolved addresses (often shared CDN ones) are a table of their own, in only while podkop is down
+    res = (g / "res.conf").read_text()
+    assert 'elements = { 45.57.40.1, 45.57.40.2 }' in res and "podkop_agent_guard_r" in res and "45.57.40.1" not in nft
+    assert not (tmp_path / "nft-rtable").exists()
     # only the rules' own domains are resolved (not the community lists), once an hour
     assert (g / "own-domains").read_text().splitlines() == ["bad", "domain", "fast.com", "netflix.com", "nflxvideo.net"]
     assert set((tmp_path / "resolved-names").read_text().split()) == {"bad", "domain", "fast.com", "netflix.com", "nflxvideo.net"}
     assert "198.18.0.0/15" in nft and "delete table inet podkop_agent_guard" in nft
-    assert (tmp_path / "nft").read_text().splitlines()[-2:] == [f"-f {g}/nft.conf", "list table inet podkop_agent_guard"]     # the table is in while podkop runs
+    assert f"-f {g}/nft.conf" in (tmp_path / "nft").read_text().splitlines() and (tmp_path / "nft-table").exists()     # the table is in while podkop runs
     assert not (tmp_path / "dnsmasq.d/podkop-agent-strict.conf").exists()               # the DNS part is not
     assert json.loads(sh("guard_status")) == {"domains": 8, "subnets": 3, "resolved": 2, "nft": True, "dns": False,
-                                              "blocked": 0, "offload": False, "boot": True}
+                                              "blocked": 0, "offload": False, "boot": True, "resolved_on": False}
     sh("guard_sync")                                   # nothing changed: nothing fetched, resolved or applied again
     assert (tmp_path / "fetched").read_text().count("\n") == 1 and (tmp_path / "nft").read_text().splitlines()[-1].startswith("list ")
     assert (tmp_path / "resolved-names").read_text().count("\n") == 5
@@ -398,6 +403,7 @@ def test_strict_guard_blocks_the_rules_destinations_while_podkop_is_down(tmp_pat
     conf = (tmp_path / "dnsmasq.d/podkop-agent-strict.conf").read_text().splitlines()
     assert "address=/netflix.com/" in conf and "address=/youtube.com/" in conf and len(conf) == 8
     assert (tmp_path / "dnsmasq-restarts").read_text().count("restart") == 1
+    assert (tmp_path / "nft-rtable").exists() and json.loads(sh("guard_status"))["resolved_on"] is True
     sh("guard_sync")                                   # still down: no second restart
     assert (tmp_path / "dnsmasq-restarts").read_text().count("restart") == 1
     # podkop starting (not finished) keeps it; podkop up takes it out
@@ -406,7 +412,7 @@ def test_strict_guard_blocks_the_rules_destinations_while_podkop_is_down(tmp_pat
     assert (tmp_path / "dnsmasq.d/podkop-agent-strict.conf").exists()
     (tmp_path / "start").write_text("0")
     sh("guard_sync")
-    assert not (tmp_path / "dnsmasq.d/podkop-agent-strict.conf").exists()
+    assert not (tmp_path / "dnsmasq.d/podkop-agent-strict.conf").exists() and not (tmp_path / "nft-rtable").exists()
     assert (tmp_path / "dnsmasq-restarts").read_text().count("restart") == 2
     assert [t for t, _ in r.events()] == ["strict_guard", "strict_guard"]
     # before a podkop restart the file goes in without a dnsmasq restart of ours (podkop's follows)
@@ -871,9 +877,9 @@ def test_kill_switch_block_list_is_kept_for_the_next_boot_and_put_back_when_chan
     (tmp_path / "pid").write_text("123")
     # the table's listing: what was loaded, with counters that move
     stubs = GUARD_STUBS + '''
-guard_nft() { echo "$*" >> "$D/nft"; case "$1" in
-  -f) cp "$2" "$D/nft-table" ;; delete) rm -f "$D/nft-table" ;;
-  list) [ -f "$D/nft-table" ] && sed "s/counter/counter packets $(cat "$D/packets" 2>/dev/null || echo 0) bytes 99/" "$D/nft-table" ;; esac; }
+guard_nft() { echo "$*" >> "$D/nft"; _t=nft-table; case "$*" in *res.conf|*_guard_r) _t=nft-rtable ;; esac; case "$1" in
+  -f) cp "$2" "$D/$_t" ;; delete) rm -f "$D/$_t" ;;
+  list) [ -f "$D/$_t" ] && sed "s/counter/counter packets $(cat "$D/packets" 2>/dev/null || echo 0) bytes 99/" "$D/$_t" ;; esac; }
 uci() { [ -f "$D/offload" ] && echo 1; }
 '''
     sh = lambda c: r.sh(stubs + c)       # noqa: E731
@@ -891,7 +897,8 @@ uci() { [ -f "$D/offload" ] && echo 1; }
     # addresses resolved again (another address, the same number of lists' lines): flash is not written
     (g / "resolved").write_text("45.57.40.9\n")
     sh("guard_sync")
-    assert "45.57.40.9" in (g / "nft.conf").read_text() and (etc / "guard.nft").stat().st_mtime_ns == stamp
+    assert "45.57.40.9" in (g / "res.conf").read_text() and (etc / "guard.nft").stat().st_mtime_ns == stamp
+    assert "podkop_agent_guard_r" in full          # the boot copy blocks them too: podkop is down after a boot
     # after a boot the lists are not back yet: the thin build does not replace the copy
     for f in (g / "lists").iterdir():
         f.unlink()
@@ -919,3 +926,18 @@ uci() { [ -f "$D/offload" ] && echo 1; }
     (etc / "strict").write_text("main\n")
     sh("guard_sync")
     assert (etc / "guard.nft").exists() and (tmp_path / "nft-table").exists()
+
+
+def test_the_resolved_table_from_the_boot_copy_goes_once_podkop_runs(tmp_path):
+    r = Router(tmp_path)
+    (tmp_path / "etc").mkdir(exist_ok=True)
+    (tmp_path / "etc/strict").write_text("main\n")
+    (tmp_path / "podkop.json").write_text(json.dumps(PODKOP))
+    (tmp_path / "pid").write_text("123")
+    (tmp_path / "nft-rtable").write_text("")          # loaded at boot by podkop-guard; this RAM knows nothing of it
+    sh = lambda c: r.sh(GUARD_STUBS + c)              # noqa: E731
+    sh("guard_sync")
+    assert not (tmp_path / "nft-rtable").exists()
+    n = (tmp_path / "nft").read_text().count("_guard_r")
+    sh("guard_sync")                                  # not asked again every round
+    assert (tmp_path / "nft").read_text().count("_guard_r") == n

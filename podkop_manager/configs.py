@@ -24,12 +24,12 @@ def to_file(name: str, config: dict, rules: dict, podkop_version: str = "", rout
     return out | ({"router": router} if router else {})
 
 
-PROBE_FIELDS = ("schedule", "auto_apply", "fix_fingerprint", "test_from", "options", "main_section", "youtube_section")
+PROBE_FIELDS = ("schedule", "schedule2", "auto_apply", "fix_fingerprint", "test_from", "options", "main_section", "youtube_section")
 
 
 def check_router(r, config: dict) -> dict:
     """A config's router part: {"kill_switch", "protected", "heal_off": [rule],
-    "probe": {schedule, auto_apply, fix_fingerprint, test_from, options,
+    "probe": {schedule, schedule2, auto_apply, fix_fingerprint, test_from, options,
     main_section, youtube_section}}, each one optional (left out: the
     router's stays). Raises ValueError."""
     if r is None:
@@ -53,10 +53,11 @@ def check_router(r, config: dict) -> dict:
         if not isinstance(p, dict) or set(p) - set(PROBE_FIELDS):
             raise ValueError(f"router.probe has {', '.join(PROBE_FIELDS)} only (keys stay in the manager)")
         probe = {}
-        if "schedule" in p:
-            if not isinstance(p["schedule"], str) or (p["schedule"] and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", p["schedule"])):
-                raise ValueError("router.probe.schedule must be HH:MM or empty")
-            probe["schedule"] = p["schedule"]
+        for k in ("schedule", "schedule2"):
+            if k in p:
+                if not isinstance(p[k], str) or (p[k] and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", p[k])):
+                    raise ValueError(f"router.probe.{k} must be HH:MM or empty")
+                probe[k] = p[k]
         for k in ("auto_apply", "fix_fingerprint"):
             if k in p:
                 probe[k] = 1 if p[k] else 0

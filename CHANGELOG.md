@@ -3,6 +3,56 @@
 Versions are podkop-probe's (`probe.sh`); a release also carries
 podkop-agent and podkop-manager.
 
+## 1.68.0 — 2026-12-12
+
+Site checks, the kill switch and server choice, from openwrt-main's log of
+2026-12-10 22:13 – 12-12 22:09 (agent 0.37.0, manager 0.55.0). Update the
+manager, then **Update agent** on each router.
+
+- **Site checks pick websites.** A rule was checked with its first domain,
+  often a CDN name with no website (google: 0emm.com, meta: akamaihd.net,
+  apple: aaplimg.com, chatgpt: humb.apple.com), and showed red while it
+  worked. Now a well-known site first (www.google.com, www.instagram.com,
+  www.apple.com, chatgpt.com…), then names like example.com, then the rest.
+- **A site that fails while other rules on the same server open theirs**
+  failed by itself: grey ("the site itself, not the connection"), not red,
+  and it never moves the rule. An automatic site that fails this way twice
+  is replaced by the rule's next domain. Most segments send through main's
+  server, so this comparison is there for them. On a VPN rule a TLS
+  failure through the tunnel counts as the site's. A certificate for other
+  names (curl 60) is the site's everywhere.
+- **Kill switch: shared addresses no longer block other sites.** The
+  addresses the kill-switch rules' own domains resolve to were refused at
+  all times. They are often Cloudflare addresses that other sites share:
+  cyberleninka.ru (8.47.69.0, 8.6.112.0) was refused by the router in 3 ms.
+  They are now a table of their own (`podkop_agent_guard_r`), loaded like the
+  NXDOMAIN file: only while podkop is down or starting. The rules' subnets
+  stay blocked at all times; the copy for the boot holds both.
+- **UDP failures count.** sing-box logs a server that cannot carry UDP
+  (QUIC) as `listen packet connection … deadline exceeded`, with no
+  destination; these never made a burst. Three in 5 minutes are now a
+  burst of that server (main-3-out: 37 of its 93 failures).
+- **No quick way back.** A server that failed in a burst is not chosen for
+  its rule for 30 minutes (main went back to main-3-out 6 s after leaving
+  it on 12-12 at 19:15).
+- **podkop-engine options** on podkop's URLTest groups, by the engine's
+  release (`-pdk-rN` in `sing-box version`; status shows `engine_rev`):
+  r24+ a second test URL (`urls`, cp.cloudflare.com) on groups that test
+  plain connectivity, so one lost test does not send a rule to its fallback
+  and back (netflix did 32 times in two days); r31+ the UDP test
+  (`udp_test`, 1.1.1.1 and 8.8.8.8), so a server whose UDP does not get
+  through stops carrying QUIC. A sing-box that refuses them gets the older
+  options alone. Protected rules accept them.
+- **Logs → Summary**: failures per server (of them UDP) and their worst
+  hour, URLTest switches per rule, DNS timeouts, for the last 24 hours or
+  the chosen time range.
+- **group_degraded**: one message when a rule's servers keep failing (3
+  bursts over 10 minutes or more), at most once an hour per rule.
+- **Evening probe**: a second time for the probe (Keys and usage → "And in
+  the evening at"); the servers are busiest then. Carried in config files.
+- `wpad.<domain>` lookups (proxy auto-discovery of devices) are unimportant
+  lines in the log.
+
 ## 1.67.0 — 2026-12-08
 
 Fewer server switches (agent 0.36.0, manager 0.54.0). Update the manager, then

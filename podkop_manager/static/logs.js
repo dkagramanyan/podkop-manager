@@ -30,11 +30,35 @@ export async function viewLogs(main, id) {
       const t = e.target.value ? new Date(e.target.value).getTime() / 1000 : 0;
       report.href = `/api/routers/${id}/support-report${t ? `?at=${t}` : ""}`;
     } });
+  // counts from the stored warnings and errors: which server failed when (the last 24 h, or the time range)
+  const summary = h("details", { class: "card", style: "padding: 12px 16px" });
+  const drawSummary = (d) => {
+    const hour = (t) => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    const worstOf = (hours) => Object.entries(hours).sort((a, b) => b[1] - a[1])[0];
+    put(summary, h("summary", {}, h("strong", {}, "Summary"), h("span", { class: "small muted" },
+      ` ${f.from || f.to ? "of the time range" : "of the last 24 hours"}: ${d.servers.reduce((n, x) => n + x.failures, 0)} server failures`
+      + `${d.worst_hour ? `, most at ${hour(d.worst_hour.t)} (${d.worst_hour.failures})` : ""}, DNS did not answer ${d.dns_timeouts} times`)),
+    d.servers.length ? h("table", { style: "margin-top: 10px" },
+      h("thead", {}, h("tr", {}, ["Server", "Failures", "Of them UDP", "Worst hour"].map((x) => h("th", {}, x)))),
+      h("tbody", {}, d.servers.map((x) => {
+        const w = worstOf(x.hours);
+        return h("tr", {}, h("td", {}, x.name === x.tag ? x.tag : `${x.name} (${x.tag})`), h("td", { class: "num" }, String(x.failures)),
+          h("td", { class: "num" }, String(x.udp)), h("td", {}, w ? `${hour(Number(w[0]))}: ${w[1]}` : ""));
+      }))) : h("p", { class: "small muted" }, "No server failed."),
+    Object.keys(d.switches).length ? h("p", { class: "small" }, "URLTest switches: ",
+      Object.entries(d.switches).map(([r, n]) => `${r} ${n}`).join(", ")) : null);
+  };
+  const loadSummary = async () => {
+    const qs = new URLSearchParams();
+    if (f.from) qs.set("since", String(secs(f.from)));
+    if (f.to) qs.set("until", String(secs(f.to)));
+    try { drawSummary(await api("GET", `/api/routers/${id}/logs/summary?${qs}`)); } catch (e) { put(summary, h("summary", {}, "Summary"), h("p", { class: "small muted" }, e.message)); }
+  };
   const page = h("div", { class: "page" },
     // the moment is the report's, not a filter of the lines below
     pageHead("Logs", null, h("span", { class: "report-at" },
       h("label", { for: "report-at", class: "xs muted" }, "Report with the stored log around"), when), report),
-    toolbar,
+    toolbar, summary,
     h("section", { class: "card clip", "aria-label": "Log lines" }, box, foot));
   put(main, page);
 
@@ -125,11 +149,11 @@ export async function viewLogs(main, id) {
     h("span", { class: "row", style: "gap: 6px" },
       h("label", { for: "log-from", class: "xs muted" }, "From"),
       h("input", { type: "datetime-local", class: "input", id: "log-from", value: f.from, disabled: !!f.buffer, style: "width: auto",
-        onchange: (e) => { f.from = e.target.value; drawAll(); load(); } }),
+        onchange: (e) => { f.from = e.target.value; drawAll(); load(); loadSummary(); } }),
       h("label", { for: "log-to", class: "xs muted" }, "to"),
       h("input", { type: "datetime-local", class: "input", id: "log-to", value: f.to, disabled: !!f.buffer, style: "width: auto",
-        onchange: (e) => { f.to = e.target.value; drawAll(); load(); } }),
-      f.from || f.to ? h("button", { type: "button", class: "link-btn", onclick: () => { f.from = f.to = ""; drawAll(); load(); } }, "Newest") : null),
+        onchange: (e) => { f.to = e.target.value; drawAll(); load(); loadSummary(); } }),
+      f.from || f.to ? h("button", { type: "button", class: "link-btn", onclick: () => { f.from = f.to = ""; drawAll(); load(); loadSummary(); } }, "Newest") : null),
     h("label", { class: "check inline", title: "Failed reverse lookups (in-addr.arpa) that devices ask by themselves, and errors of a VPN rule while its tunnel is down: nothing else breaks" },
       h("input", { type: "checkbox", checked: f.noise, disabled: !!f.buffer, onchange: (e) => { f.noise = e.target.checked; load(); } }),
       "Show unimportant lines"),
@@ -151,6 +175,7 @@ export async function viewLogs(main, id) {
   const drawAll = () => { drawTools(); drawFoot(); };
 
   drawAll();
+  loadSummary();
   await load();
   S.view = {
     onLog: (m) => {

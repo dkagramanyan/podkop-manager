@@ -41,6 +41,8 @@ TEXT = {
                                  + ("failed podkop's test; " if d.get("reason") == "test" else f"did not open {d.get('site')}; ")
                                  + f"switched to {d.get('to_name') or d.get('to')}"
                                  + (", held there" if d.get("held") else f" for {span(d.get('lease') or 1800)}"),
+    "group_degraded": lambda d: f"{d.get('section')}: its servers keep failing real connections "
+                                f"({d.get('bursts')} bursts in {d.get('minutes')} min: {', '.join(d.get('servers') or [])})",
     "server_bad": lambda d: f"{d.get('rule')}: {d.get('server')} failed real connections twice in a day; "
                             "kept out of the nightly pick and of moves for 7 days",
     "zapret_removed": lambda d: "zapret was removed from the router (agent 0.32): its rules use their servers",
