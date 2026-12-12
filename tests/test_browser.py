@@ -436,8 +436,12 @@ def test_rule_servers_show_flags_and_sort_by_ping(tmp_path):
             page.wait_for_selector("#probe-sched")
             page.fill("#probe-sched", "03:30")
             page.locator("#probe-sched").dispatch_event("change")
-            page.wait_for_selector("#nightly-probe :text('Every night at 03:30')")
+            page.wait_for_selector("#nightly-probe :text('Every day at 03:30')")
             assert db.probe_settings(1)["schedule"] == "03:30"
+            page.fill("#probe-sched2", "19:00")
+            page.locator("#probe-sched2").dispatch_event("change")
+            page.wait_for_selector("#nightly-probe :text('Every day at 03:30 and 19:00')")
+            assert db.probe_settings(1)["schedule2"] == "19:00"
             assert errors == [], errors
             browser.close()
     finally:
