@@ -21,6 +21,12 @@ def _servers(d: dict) -> str:
     return f"borrowed {n} server{'s' if n != 1 else ''}" if n else "nothing to borrow"
 
 
+def _lists_from(src) -> str:
+    return {"manager": "the manager's copy", "router": "the router's copy"}.get(src, f"a download from {src}")
+
+
+LISTS_WHY = {"failed": "GitHub or DNS did not answer", "partial": "some lists failed", "hung": "the update hung"}
+
 # event -> text; an event that is not here is not sent
 TEXT = {
     "group_down": lambda d: f"{d.get('section')}: no server answers ({_servers(d)})",
@@ -43,6 +49,11 @@ TEXT = {
                                  + (", held there" if d.get("held") else f" for {span(d.get('lease') or 1800)}"),
     "group_degraded": lambda d: f"{d.get('section')}: its servers keep failing real connections "
                                 f"({d.get('bursts')} bursts in {d.get('minutes')} min: {', '.join(d.get('servers') or [])})",
+    "lists_restored": lambda d: f"podkop's IP lists did not download ({LISTS_WHY.get(d.get('why'), d.get('why'))}); "
+                                f"{d.get('count')} subnets put back from {_lists_from(d.get('from'))}",
+    "podkop_restart_sites": lambda d: f"sites of {', '.join(d.get('rules') or [])} did not open for {d.get('minutes')} min "
+                                      "while other rules worked; podkop restarted",
+    "podkop_restart_failed": lambda d: f"podkop could not be restarted for {', '.join(d.get('rules') or [])}: {d.get('message') or ''}",
     "server_bad": lambda d: f"{d.get('rule')}: {d.get('server')} failed real connections twice in a day; "
                             "kept out of the nightly pick and of moves for 7 days",
     "zapret_removed": lambda d: "zapret was removed from the router (agent 0.32): its rules use their servers",

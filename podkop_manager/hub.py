@@ -34,6 +34,7 @@ ALERT_EVENTS = ("reverted", "revert_failed", "apply_interrupted", "group_down", 
                 "settings_failed", "server_down")
 OFFLINE_SECONDS = 300    # a router the manager cannot reach for this long is reported
 WAKE_GAP = 5             # seconds at least between two status calls woken by events
+LISTS_RESEND = 300       # s before this manager's copy of the IP lists is sent to a router again
 NOTIFY_KEEP = 2 * 86400  # a late alert older than this is not sent any more
 POLL_SECONDS = 30        # a router's status while someone has the web interface open ...
 POLL_IDLE_SECONDS = 120  # ... and while nobody looks (its events still come at once, on their own stream)
@@ -160,6 +161,12 @@ class RouterRuntime:
         self.switch_after: dict[str, float] = {}    # rule -> no switch try before this time
         self.hold_after: dict[str, float] = {}      # rule -> no try to hold it again before this time
         self.burst_at: dict[str, float] = {}        # server -> when its last burst of errors was counted
+        self.site_bad_since: dict[str, float] = {}  # rule -> since when none of its sites opened (1.69)
+        self.restart_spent: set[str] = set()        # rules a restart did not bring back (none again until they work)
+        self.site_ok_seen: set[str] = set()         # rules whose sites opened since this manager started
+        self.lists_busy = False                     # the IP lists' copy is being read or sent (1.69)
+        self.lists_sent = 0.0                       # when this manager's copy was last sent
+        self.lists_copy: dict | None = None         # this manager's copy: {t, key, count}
 
     def snapshot(self) -> dict:
         return {"id": self.id, "name": self.row["name"], "host": self.row["host"], "port": self.row["port"],
@@ -167,7 +174,7 @@ class RouterRuntime:
                 "status": self.status, "proxies": self.proxies, "names": self.names,
                 "draft": self.draft, "alert": self.alert, "usage": self.usage, "exits": self.exits,
                 "connection_check": self.connection_check, "scheduled": self.scheduled, "undone": self.undone,
-                "sites": self.sites}
+                "sites": self.sites, "lists_copy": self.lists_copy}
 
 
 class Hub:
@@ -310,6 +317,9 @@ class Hub:
                 rt.offline_told = False
                 self._event(rt, "router_online", {})
             self._check_exits(rt)
+            if not rt.lists_busy and (rt.status.get("lists") or {}).get("state"):
+                rt.lists_busy = True
+                self._background(rt, self.sync_lists(rt))
         except AgentError as e:
             rt.online, rt.error = False, e.message
             rt.down_since = rt.down_since or time.time()
@@ -613,6 +623,86 @@ class Hub:
             if (rt.site_fails[rule] >= sites.SWITCH_AFTER and (opts.get("auto_switch", True) or rule in held)
                     and (not others or "ok" in others)):
                 self._background(rt, self.switch_server(rt, rule, next(iter(v["sites"])), "its sites did not open"))
+        self.restart_check(rt, opts)
+
+    def restart_check(self, rt: RouterRuntime, opts: dict, now: float | None = None) -> None:
+        """podkop restarted (1.69) when the sites of a rule have not opened for
+        restart_after seconds while another rule's do: moving the rule to its
+        other servers did not help, so sing-box or podkop's nft sets are
+        stuck (podkop's start fills them again). Only for a rule seen working
+        since this manager started; not for a pinned or VPN rule (its tunnel)
+        or one self-heal has down (no server answers, or its kill switch
+        refuses): a restart does not bring those back. At most once in
+        RESTART_PAUSE (kept in the database: a redeploy does not reset it),
+        and a rule a restart did not bring back does not ask again until its
+        sites open."""
+        now = time.time() if now is None else now
+        rules = (rt.sites or {}).get("rules") or {}
+        for rule in list(rt.site_bad_since):
+            if rule not in rules:
+                rt.site_bad_since.pop(rule)
+        for rule, v in rules.items():
+            if v["state"] == "bad" and all(x.get("server") for x in v["sites"].values()):
+                rt.site_bad_since.setdefault(rule, now)
+            else:
+                rt.site_bad_since.pop(rule, None)
+                if v["state"] == "ok":
+                    rt.restart_spent.discard(rule)
+                    rt.site_ok_seen.add(rule)
+        if not opts.get("auto_restart", True):
+            return
+        after = opts.get("restart_after", sites.DEFAULTS["restart_after"])
+        cfg = (rt.config or {}).get("config") or {}
+        vpn = {x["name"] for x in cfg.get("sections", []) if (x.get("options") or {}).get("connection_type") == "vpn"}
+        down = set((((rt.status or {}).get("heal") or {}).get("groups") or {}))
+        due = sorted(r for r, t in rt.site_bad_since.items()
+                     if now - t >= after and r in rt.site_ok_seen and r not in rt.restart_spent
+                     and r not in self.pinned(rt) and r not in vpn and r not in down)
+        working = [r for r, v in rules.items() if v["state"] == "ok" and r not in rt.site_bad_since]
+        podkop_st = (rt.status or {}).get("podkop") or {}
+        last = self.db.get_setting(f"auto_restart_at:{rt.id}", 0) or 0
+        if (not due or not working or now - last < sites.RESTART_PAUSE
+                or podkop_st.get("busy") or not podkop_st.get("running")):
+            return
+        self.db.set_setting(f"auto_restart_at:{rt.id}", now)
+        rt.restart_spent |= set(due)
+        self._background(rt, self.restart_for_sites(rt, due, round((now - min(rt.site_bad_since[r] for r in due)) / 60)))
+
+    async def restart_for_sites(self, rt: RouterRuntime, rules: list, minutes: int) -> None:
+        self._event(rt, "podkop_restart_sites", {"rules": rules, "minutes": minutes})
+        try:
+            await rt.agent.call("service", "restart", timeout=90)
+        except AgentError as e:
+            self._event(rt, "podkop_restart_failed", {"rules": rules, "message": e.message})
+
+    async def sync_lists(self, rt: RouterRuntime) -> None:
+        """podkop's IP lists (1.69): the router keeps a copy of its subnet sets
+        (RAM) after each update that worked; the manager keeps the newest one
+        too and sends it back when podkop's update failed and the router has
+        none for its settings now (after a reboot: RAM is empty)."""
+        try:
+            st = rt.status.get("lists") or {}
+            if "lists" not in ((rt.status.get("agent") or {}).get("capabilities") or []):
+                return
+            mine = self.db.get_setting(f"lists_copy:{rt.id}", None) or {}
+            theirs = st.get("copy") or {}
+            if theirs.get("from") == "router" and theirs.get("t", 0) > mine.get("t", 0):
+                got = await rt.agent.call("lists-get", timeout=30)
+                if isinstance(got, dict) and isinstance(got.get("sets"), dict) and got.get("key") and got.get("t"):
+                    self.db.set_setting(f"lists_copy:{rt.id}", got)
+                    mine = got
+            elif (st.get("state") in ("failed", "partial", "hung") and mine.get("key") == st.get("key")
+                    and (theirs.get("key") != st.get("key") or theirs.get("t", 0) < mine.get("t", 0))
+                    and time.time() - rt.lists_sent >= LISTS_RESEND):
+                rt.lists_sent = time.time()
+                await rt.agent.call("lists-put", payload=mine, timeout=60)
+        except AgentError as e:
+            log.info("IP lists of %s: %s", rt.row["host"], e.message)
+        finally:
+            rt.lists_busy = False
+        if mine.get("t"):
+            rt.lists_copy = {"t": mine["t"], "key": mine.get("key"),
+                             "count": sum(len(v) for v in (mine.get("sets") or {}).values() if isinstance(v, list))}
 
     def _server_error(self, rt: RouterRuntime, obs: dict) -> None:
         """A server of a rule fails in sing-box's log (a timeout, a reset, a

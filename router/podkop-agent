@@ -12,7 +12,7 @@
 # $SSH_ORIGINAL_COMMAND, requests come as JSON on stdin, answers go as JSON to
 # stdout: {"v":1,"ok":true,"data":...} or {"v":1,"ok":false,"error":{...}}.
 
-AGENT_VERSION="0.37.0"
+AGENT_VERSION="0.38.0"
 PROTO=1
 ETC=/etc/podkop-agent
 RUN=/tmp/podkop-agent
@@ -36,9 +36,9 @@ reply() { printf '{"v":%s,"ok":true,"data":%s}\n' "$PROTO" "${1:-null}"; exit 0;
 
 capabilities() {
   if command -v cmd_diagnostics >/dev/null 2>&1 && command -v cmd_eligibility >/dev/null 2>&1; then
-    if command -v heal_check >/dev/null 2>&1; then printf '["diagnostics","eligibility","heal","strict","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch","server-hold"]'
-    else printf '["diagnostics","eligibility","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch","server-hold"]'; fi
-  else printf '["resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check"]'; fi
+    if command -v heal_check >/dev/null 2>&1; then printf '["diagnostics","eligibility","heal","strict","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch","server-hold","lists"]'
+    else printf '["diagnostics","eligibility","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch","server-hold","lists"]'; fi
+  else printf '["resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","lists"]'; fi
 }
 
 # fail <code> <message> [details json]
@@ -554,9 +554,10 @@ health_prog() {
 # health_add <in> <out>: the options above into a sing-box config; an engine
 # that refuses the newer two gets the first ones alone (checked only then)
 health_add() {
-  _hp=$(health_prog)
-  jq --arg u2 "$URLTEST_URL2" "$_hp" "$1" > "$2" 2>/dev/null || return 1
-  [ "$_hp" = "$HEALTH_JQ" ] && return 0
+  # (_hg, not _hp: hot_apply keeps sing-box's pid in _hp across this call)
+  _hg=$(health_prog)
+  jq --arg u2 "$URLTEST_URL2" "$_hg" "$1" > "$2" 2>/dev/null || return 1
+  [ "$_hg" = "$HEALTH_JQ" ] && return 0
   sing-box check -c "$2" >/dev/null 2>&1 && return 0
   logger -t podkop-agent "sing-box refused the URLTest groups' second URL or UDP test: left out"
   jq "$HEALTH_JQ" "$1" > "$2" 2>/dev/null
@@ -921,6 +922,257 @@ cmd_protect() {
   reply "$(jq -nc --argjson p "$(protected_json)" '{protected: $p}')"
 }
 
+# --- podkop's IP lists: a copy for when they do not download ------------------------
+
+# podkop loads its IP lists (telegram, meta, discord, the hosting lists, ...)
+# from GitHub into two nft sets at every start and then on its schedule. A
+# start empties the sets, so a start whose download fails (GitHub does not
+# answer: podkop gives up after 80 s) leaves those rules without their
+# subnets until a later update works. After each update that worked the
+# daemon keeps what the sets hold (RAM only: no flash writes); the manager
+# keeps a copy too and sends it back when the router has none (after a
+# reboot). When an update fails or hangs and the sets hold less than the copy,
+# the copy goes back in (nothing is removed: the sets merge what is added); a
+# failed hourly update leaves the sets as they were. With no copy for the
+# settings now (a reboot, the manager away) the agent downloads the rules'
+# community lists itself: GitHub, else two CDN mirrors of the same files
+# (podkop asks only GitHub). Either way podkop's update is
+# run again, LISTS_RETRY s later, then twice as long each time, up to an hour.
+LISTS=$RUN/lists
+LISTS_SETS="podkop_subnets podkop_discord_subnets"
+LISTS_RETRY=600          # s before the first update run here, doubled after each failed one
+LISTS_RETRY_MAX=3600
+LISTS_HANG=300           # s an update may run before it counts as failed
+LISTS_CHUNK=500          # elements in one nft command
+# what the sets are built from: a copy made under other settings is not used
+LISTS_KEY_JQ='[.sections[]? | select(.type == "section") | {n: .name, o: ((.options // {})
+  | {connection_type, community_lists, remote_subnet_lists, local_subnet_lists, user_subnets, user_subnets_text, user_subnet_list_type})}]
+  | sort_by(.n)'
+# podkop's community lists that are subnets (constants.sh: <list>.lst under
+# GITHUB_RAW_URL/Subnets/IPv4), and where the same files are
+LISTS_SERVICES=" twitter meta telegram cloudflare hetzner ovh digitalocean cloudfront discord roblox "
+LISTS_SOURCES="https://raw.githubusercontent.com/itdoginfo/allow-domains/main
+https://cdn.jsdelivr.net/gh/itdoginfo/allow-domains@main https://fastly.jsdelivr.net/gh/itdoginfo/allow-domains@main"
+NFT_ELEM_JQ='[.nftables[]? | select(.set) | .set.elem[]?
+  | if type == "string" then . elif .prefix then "\(.prefix.addr)/\(.prefix.len)"
+    elif .range then "\(.range[0])-\(.range[1])" else empty end]'
+
+lists_key() { _lk=$(seen_json) || return 1; printf '%s' "$_lk" | jq -cS "$LISTS_KEY_JQ" | md5sum | cut -c 1-16; }
+
+# lists_last: podkop's last list update in the system log -> "<state>\t<its
+# first line>" (the line, with its time, names the run). state: ok, partial
+# (a list did not download), failed (no DNS or GitHub), running. Nothing when
+# the log holds no update.
+lists_last() {
+  logread 2>/dev/null | awk -v tab="$TAB" '
+    /podkop.*Starting lists update/ { s = "running"; e = 0; l = $0; next }
+    s == "" { next }
+    /podkop.*\[error\] Download .* failed/ { e = 1; next }
+    /podkop.*(check failed after|Lists update failed)/ { s = "failed"; next }
+    /podkop.*Lists update completed successfully/ { s = e ? "partial" : "ok"; next }
+    END { if (s != "") printf "%s%s%s\n", s, tab, l }'
+}
+
+# lists_clean: IPv4 addresses, subnets and ranges only, one a line
+lists_clean() {
+  tr -d '\r' | while IFS= read -r _lc; do
+    case "$_lc" in ""|*[!0-9./-]*) ;; *) printf '%s\n' "$_lc" ;; esac
+  done
+}
+
+# lists_save <key> <run>: what podkop's sets hold now becomes the copy
+lists_save() {
+  for _ls in $LISTS_SETS; do
+    nft -j list set inet PodkopTable "$_ls" 2>/dev/null | jq -c "$NFT_ELEM_JQ" > "$LISTS/new.$_ls" 2>/dev/null
+    [ -s "$LISTS/new.$_ls" ] || echo '[]' > "$LISTS/new.$_ls"
+  done
+  jq -nc --arg k "$1" --arg run "$2" --argjson t "$(date +%s)" \
+    --slurpfile a "$LISTS/new.podkop_subnets" --slurpfile b "$LISTS/new.podkop_discord_subnets" \
+    '{key: $k, run: $run, t: $t, from: "router", sets: ({podkop_subnets: $a[0], podkop_discord_subnets: $b[0]}
+      | with_entries(select(.value | length > 0)))}' > "$LISTS/copy.new" 2>/dev/null &&
+    jq -e '.sets.podkop_subnets | length > 0' "$LISTS/copy.new" >/dev/null 2>&1 &&
+    mv "$LISTS/copy.new" "$LISTS/copy.json"
+  rm -f "$LISTS/copy.new" "$LISTS"/new.*
+}
+
+# podkop makes the discord set only while it loads that list (with a rule for
+# Discord's voice ports): the same here when it did not get that far
+lists_discord_set() (
+  . "$PODKOP_LIB/constants.sh" 2>/dev/null || exit 1
+  nft list chain inet PodkopTable mangle >/dev/null 2>&1 || exit 1
+  nft add set inet PodkopTable podkop_discord_subnets '{ type ipv4_addr; flags interval; auto-merge; }' &&
+    nft add rule inet PodkopTable mangle iifname "@$NFT_INTERFACE_SET_NAME" ip daddr "@podkop_discord_subnets" \
+      udp dport '{ 19000-20000, 50000-65535 }' meta mark set "$NFT_FAKEIP_MARK" counter
+)
+
+# lists_short: podkop's sets hold fewer elements than the copy (a start
+# emptied them); a failed hourly update leaves them as they were
+lists_short() {
+  _lh=0
+  for _ls in $LISTS_SETS; do
+    _lc=$(nft -j list set inet PodkopTable "$_ls" 2>/dev/null | jq "$NFT_ELEM_JQ | length" 2>/dev/null)
+    case "$_lc" in ""|*[!0-9]*) _lc=0 ;; esac
+    _lh=$((_lh + _lc))
+  done
+  [ "$_lh" -lt "$(jq '[.sets[]? | length] | add // 0' "$LISTS/copy.json" 2>/dev/null || echo 0)" ]
+}
+
+# lists_add <set> <file>: the file's elements (cleaned) into one of podkop's
+# sets -> how many went in
+lists_add() {
+  lists_clean < "$2" > "$LISTS/put"
+  _la=0
+  if [ -s "$LISTS/put" ]; then
+    if nft list set inet PodkopTable "$1" >/dev/null 2>&1 || { [ "$1" = podkop_discord_subnets ] && lists_discord_set; }; then
+      awk -v s="$1" -v n="$LISTS_CHUNK" '
+        (NR - 1) % n == 0 { if (NR > 1) print " }"; printf "add element inet PodkopTable %s { %s", s, $0; next }
+        { printf ", %s", $0 }
+        END { if (NR) print " }" }' "$LISTS/put" > "$LISTS/put.nft"
+      nft -f "$LISTS/put.nft" 2>/dev/null && _la=$(wc -l < "$LISTS/put")
+    fi
+  fi
+  rm -f "$LISTS/put" "$LISTS/put.nft"
+  echo "$_la"
+}
+
+# lists_restore: the copy into podkop's sets -> the number of elements put in
+lists_restore() {
+  _lt=0
+  for _ls in $LISTS_SETS; do
+    jq -r --arg s "$_ls" '.sets[$s][]?' "$LISTS/copy.json" > "$LISTS/one" 2>/dev/null
+    _lt=$((_lt + $(lists_add "$_ls" "$LISTS/one")))
+  done
+  rm -f "$LISTS/one"
+  echo "$_lt"
+}
+
+# lists_fetch: the rules' community subnet lists from the first source that
+# gives all of them, into podkop's sets -> "<count> <source host>"; fails
+# when no source does (or no rule has such a list)
+lists_fetch() {
+  _lf=$(seen_json | jq -r '[.sections[]? | select(.type == "section") | (.options.community_lists // [])
+    | if type == "array" then .[] else . end] | unique | .[]' 2>/dev/null | while IFS= read -r _lv; do
+      case "$LISTS_SERVICES" in *" $_lv "*) printf '%s ' "$_lv" ;; esac
+    done)
+  [ -n "$_lf" ] || return 1
+  for _lu in $LISTS_SOURCES; do
+    rm -f "$LISTS"/got.*; _lok=1
+    for _lv in $_lf; do
+      if command -v curl >/dev/null 2>&1; then curl -fsSL --max-time 10 -o "$LISTS/got.$_lv" "$_lu/Subnets/IPv4/$_lv.lst" 2>/dev/null
+      else wget -q -T 10 -O "$LISTS/got.$_lv" "$_lu/Subnets/IPv4/$_lv.lst" 2>/dev/null; fi
+      [ -s "$LISTS/got.$_lv" ] || { _lok=0; break; }
+    done
+    [ "$_lok" = 1 ] && break
+  done
+  if [ "$_lok" != 1 ]; then rm -f "$LISTS"/got.*; return 1; fi
+  _lt=0
+  for _lv in $_lf; do
+    if [ "$_lv" = discord ]; then _ls=podkop_discord_subnets; else _ls=podkop_subnets; fi
+    _lt=$((_lt + $(lists_add "$_ls" "$LISTS/got.$_lv")))
+  done
+  rm -f "$LISTS"/got.*
+  _lu=${_lu#https://}
+  echo "$_lt ${_lu%%/*}"
+}
+
+# lists_retry <seconds> [delay]: podkop's update again (after delay s), unless
+# one was run here less than that long ago
+lists_retry() {
+  mkdir -p "$LISTS"
+  _lr=$(cat "$LISTS/retry.t" 2>/dev/null || echo 0)
+  [ $(( $(date +%s) - _lr )) -ge "$1" ] || return 0
+  date +%s > "$LISTS/retry.t"
+  echo $(( $(cat "$LISTS/retry.n" 2>/dev/null || echo 0) + 1 )) > "$LISTS/retry.n"
+  logger -t podkop-agent "podkop's IP lists did not all download; asking podkop for them again"
+  setsid sh -c "sleep ${2:-0}; podkop list_update" </dev/null >/dev/null 2>&1 8>&- 9>&- &
+}
+
+# lists_gap: s between two updates run here, by how many failed in a row
+lists_gap() {
+  _lgn=$(cat "$LISTS/retry.n" 2>/dev/null || echo 0); _lgg=$LISTS_RETRY
+  while [ "$_lgn" -gt 0 ] && [ "$_lgg" -lt "$LISTS_RETRY_MAX" ]; do _lgg=$((_lgg * 2)); _lgn=$((_lgn - 1)); done
+  [ "$_lgg" -le "$LISTS_RETRY_MAX" ] || _lgg=$LISTS_RETRY_MAX
+  echo "$_lgg"
+}
+
+# lists_round: the daemon, every minute while sing-box runs. Writes
+# $LISTS/state.json for "status".
+lists_round() {
+  mkdir -p "$LISTS"
+  _lw=$(lists_last); _lkey=$(lists_key) || return 0
+  _lst=${_lw%%"$TAB"*}; _lrun=${_lw#*"$TAB"}; _lnow=$(date +%s); _lnext=""
+  [ -n "$_lw" ] || _lst=none
+  if [ "$_lst" = running ]; then
+    if [ "$(cat "$LISTS/seen.run" 2>/dev/null)" != "$_lrun" ]; then printf '%s' "$_lrun" > "$LISTS/seen.run"; echo "$_lnow" > "$LISTS/seen.t"; fi
+    [ $((_lnow - $(cat "$LISTS/seen.t" 2>/dev/null || echo "$_lnow"))) -lt "$LISTS_HANG" ] || _lst=hung
+  fi
+  case "$_lst" in
+    ok)
+      [ "$(jq -r '.run // ""' "$LISTS/copy.json" 2>/dev/null)" = "$_lrun" ] || lists_save "$_lkey" "$_lrun"
+      rm -f "$LISTS/retry.t" "$LISTS/retry.n" ;;
+    failed|partial|hung)
+      if [ "$(cat "$LISTS/restored.run" 2>/dev/null)" != "$_lrun" ]; then
+        _ln=0; _lfrom=""; _lct=null
+        if [ -s "$LISTS/copy.json" ] && [ "$(jq -r '.key // ""' "$LISTS/copy.json" 2>/dev/null)" = "$_lkey" ]; then
+          printf '%s' "$_lrun" > "$LISTS/restored.run"
+          if lists_short; then
+            _ln=$(lists_restore); _lfrom=$(jq -r .from "$LISTS/copy.json"); _lct=$(jq .t "$LISTS/copy.json")
+          fi
+        elif _lgot=$(lists_fetch); then
+          # (no copy for these settings: the lists from a mirror, and they are the copy now)
+          printf '%s' "$_lrun" > "$LISTS/restored.run"
+          _ln=${_lgot%% *}; _lfrom=${_lgot#* }
+          lists_save "$_lkey" "$_lrun" && jq -c --arg f "$_lfrom" '.from = $f' "$LISTS/copy.json" > "$LISTS/copy.new" &&
+            mv "$LISTS/copy.new" "$LISTS/copy.json"
+        fi
+        if [ "${_ln:-0}" -gt 0 ]; then
+          jq -nc --argjson t "$_lnow" --argjson n "$_ln" --arg why "$_lst" --arg from "$_lfrom" --argjson ct "${_lct:-null}" \
+            '{t: $t, count: $n, why: $why, from: $from, copy_t: $ct}' > "$LISTS/restored.json"
+          logger -t podkop-agent "podkop's IP lists: update $_lst; $_ln subnets put back ($_lfrom)"
+          event lists_restored "$(cat "$LISTS/restored.json")"
+        fi
+      fi
+      # (the first time: the failure is seen now, the first update LISTS_RETRY later)
+      [ -s "$LISTS/retry.t" ] || echo "$_lnow" > "$LISTS/retry.t"
+      lists_retry "$(lists_gap)"
+      _lnext=$(( $(cat "$LISTS/retry.t") + $(lists_gap) )) ;;
+  esac
+  [ -s "$LISTS/copy.json" ] || rm -f "$LISTS/copy.json"
+  jq -nc --arg st "$_lst" --arg run "$(printf '%s' "$_lrun" | cut -c 1-24)" --arg k "$_lkey" --argjson t "$_lnow" \
+    --argjson copy "$(jq -c '{t, key, from, run, count: ([.sets[]? | length] | add // 0)}' "$LISTS/copy.json" 2>/dev/null || echo null)" \
+    --argjson rs "$(cat "$LISTS/restored.json" 2>/dev/null || echo null)" \
+    --arg next "${_lnext:-}" \
+    '{state: $st, run: (if $run == "" then null else $run end), key: $k, checked: $t, copy: $copy,
+      restored: $rs, next_try: ($next | tonumber? // null)}' > "$LISTS/state.new" && mv "$LISTS/state.new" "$LISTS/state.json"
+}
+
+# lists-get: the copy -> {key, run, t, from, sets} or null
+cmd_lists_get() { reply "$(jq -c . "$LISTS/copy.json" 2>/dev/null || echo null)"; }
+
+# lists-put: stdin a copy the manager kept ({key, t, sets: {set: [elements]}});
+# taken when the router has none for its settings now, or an older one; put
+# into the sets at once when podkop's last update failed -> {stored, state}
+cmd_lists_put() {
+  mkdir -p "$LISTS"
+  head -c 1048576 > "$LISTS/in.$$"
+  jq -e '(.key | type == "string") and (.t | type == "number")
+    and (.sets | type == "object" and all(.[]; type == "array" and all(.[]; type == "string")))' "$LISTS/in.$$" >/dev/null 2>&1 ||
+    { rm -f "$LISTS/in.$$"; fail bad_request 'expected {"key": "...", "t": seconds, "sets": {"podkop_subnets": [...]}}'; }
+  _pk=$(lists_key) || { rm -f "$LISTS/in.$$"; fail error "could not read podkop's settings"; }
+  _ps=false
+  if [ "$(jq -r .key "$LISTS/in.$$")" = "$_pk" ] && { [ "$(jq -r '.key // ""' "$LISTS/copy.json" 2>/dev/null)" != "$_pk" ] ||
+     [ "$(jq -r '.t // 0' "$LISTS/copy.json" 2>/dev/null)" -lt "$(jq -r '.t | floor' "$LISTS/in.$$")" ]; }; then
+    jq -c --arg s "$LISTS_SETS" '{key, t: (.t | floor), run: (.run // ""), from: "manager",
+      sets: (.sets | with_entries(select(.key as $k | $s | split(" ") | index($k))))}' "$LISTS/in.$$" > "$LISTS/copy.json" && _ps=true
+  fi
+  rm -f "$LISTS/in.$$"
+  # (not while an apply or a start runs: they reload the sets themselves)
+  if [ "$_ps" = true ] && [ -n "$(singbox_pid)" ] && [ "$(podkop_start_state)" != running ]; then
+    ( flock -n 9 || exit 0; lists_round ) 9> "$RUN/apply.lock"
+  fi
+  reply "$(jq -nc --argjson s "$_ps" --argjson st "$(jq -c . "$LISTS/state.json" 2>/dev/null || echo null)" '{stored: $s, state: $st}')"
+}
+
 # --- watchdog -------------------------------------------------------------------
 
 # recover: podkop is enabled but sing-box is gone (failsafe, crash, reboot);
@@ -1064,7 +1316,7 @@ daemon() {
   mkdir -p "$RUN/jobs" "$RUN/guard" "$ETC"
   event agent_started "$(jq -nc --arg v "$AGENT_VERSION" '{version: $v}')"
   undo_interrupted
-  _last=""; _down=0; _heal=0; _pintry=0
+  _last=""; _down=0; _heal=0; _pintry=0; _lists=0
   guard_watch $$ & _gw=$!
   trap 'kill_children "$_gw"; exit 0' TERM INT
   _tidy=0
@@ -1100,6 +1352,9 @@ daemon() {
       # dead groups, every 30 s
       _heal=$(( (_heal + 1) % 2 ))
       if [ "$_heal" = 0 ] && command -v heal_check >/dev/null 2>&1 && clock_ok; then heal_check; fi
+      # podkop's IP lists, every minute
+      _lists=$(( (_lists + 1) % 4 ))
+      [ "$_lists" = 1 ] && lists_round
       [ "$_down" -ge 2 ] && event podkop_up
       _down=0
       # tried every round until the Clash API answers and the pins are back;
@@ -1970,6 +2225,7 @@ cmd_status() {
     --arg now "$(date +%s)" --arg clk "$(clock_ok && echo 1 || echo 0)" --argjson swatch "$_sw" \
     --argjson safe "$(safe_json)" --argjson prot "$(protected_json)" --argjson sent "$(sentinel_json)" \
     --argjson swaps "$(swaps_json)" \
+    --argjson lists "$(jq -c . "$LISTS/state.json" 2>/dev/null || echo null)" \
     --arg beat "$(_b=$(date -r "$RUN/beat" +%s 2>/dev/null) && echo $(( $(date +%s) - _b )))" \
     --arg fdn "$([ -z "$_pid" ] || ls "/proc/$_pid/fd" 2>/dev/null | wc -l)" \
     --arg fdm "$([ -z "$_pid" ] || awk '/^Max open files/ { print $4 }' "/proc/$_pid/limits" 2>/dev/null)" \
@@ -1981,7 +2237,7 @@ cmd_status() {
       singbox: {version: $fixed.singbox, features: $fixed.features,
                 fds: (if ($fdn | tonumber? // 0) > 0 then {open: ($fdn | tonumber), limit: ($fdm | tonumber? // null)} else null end)},
       fingerprint: $fp, last_good: $lg, pins: $pins, probe: {state: $probe, version: $fixed.probe, cron: $pcron},
-      engine: $fixed.engine, heal: $heal, proxies: $px[0], ipv6: $v6, watched: $swatch, switched: $swaps,
+      engine: $fixed.engine, heal: $heal, lists: $lists, proxies: $px[0], ipv6: $v6, watched: $swatch, switched: $swaps,
       daemon: {beat: ($beat | tonumber? // null)}, safe_mode: $safe, protected: $prot, sentinel: $sent,
       failsafe: (if $fs == "" then null else {time: $fst, message: $fs} end)}')
   rm -f "$RUN/status.$$.px"
@@ -2776,6 +3032,8 @@ case "$_cmd" in
   strict)        command -v cmd_strict >/dev/null || fail unsupported "reinstall agent for strict rules"; cmd_strict ;;
   resolve)       cmd_resolve ;;
   site-check)    cmd_site_check ;;
+  lists-get)     cmd_lists_get ;;
+  lists-put)     cmd_lists_put ;;
   server-switch) cmd_server_switch "$@" ;;
   devices)       cmd_devices ;;
   route)         cmd_route ;;

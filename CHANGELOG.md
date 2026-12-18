@@ -3,6 +3,51 @@
 Versions are podkop-probe's (`probe.sh`); a release also carries
 podkop-agent and podkop-manager.
 
+## 1.69.0 — 2026-12-19
+
+podkop's IP lists and in-place reloads, from openwrt-main's log of
+2026-12-17 00:13 – 12-18 23:13 (agent 0.38.0, manager 0.56.0). Update the
+manager, then **Update agent** on each router.
+
+- **Reloads in place work again.** Since 1.68.0 every change that only
+  touched servers restarted podkop fully: `health_add` reused the variable
+  that held sing-box's pid, so `kill -HUP` got a jq program and failed
+  ("sing-box did not take the signal"). Seen at 03:13 on 12-17 and 03:15 on
+  12-18; each such restart also emptied podkop's IP lists until they
+  downloaded again.
+- **A copy of podkop's IP lists.** podkop loads the subnets of its
+  community lists (telegram, meta, discord, cloudflare, the hosting lists…)
+  from GitHub at every start and every hour, and asks only GitHub. A
+  failed hourly update keeps the lists it had (12-17 at 11:13, 16:13, 17:13
+  and 19:13 on openwrt-main), but a start empties them, so a start without
+  GitHub leaves those rules without their subnets until an update works.
+  The agent now keeps what the sets hold after each update that worked (RAM
+  only), and the manager keeps the newest copy too. When an update fails,
+  or hangs for 5 minutes, and the sets hold less than the copy, the copy
+  goes back in (adding only). With no copy for the settings now (a reboot
+  with the manager away) the agent downloads the rules' lists itself:
+  GitHub, else cdn.jsdelivr.net or fastly.jsdelivr.net (the same files).
+  podkop's own update runs again after 10 minutes, then 20, 40 and every 60.
+  After a reboot the manager sends its copy when the first update fails. A
+  copy is used only with the list settings it was made with. Shown under
+  Connection health → Protection and settings → podkop's IP lists; event
+  `lists_restored`. Only the subnet lists: domain lists are rule sets that
+  sing-box downloads and caches itself.
+- **Self-heal saw only half of the failed updates.** It looked for
+  `[error] Download … failed`, but a failed GitHub check logs
+  `GitHub connection check failed` and nothing else. It now reads the
+  update's result.
+- **Restart podkop when a rule's sites stay shut.** When a rule's sites do
+  not open for 10 minutes (5, 10, 15 or 30, in Site checks) while another
+  rule's do, podkop is restarted: switching servers did not help, so sing-box
+  or the nft sets are stuck. Only for a rule seen working since the manager
+  started; not for pinned or VPN rules, nor for a rule self-heal reports
+  down (no server answers, or its kill switch refuses); at most once an
+  hour (kept in the database). A rule a restart did not bring back does not
+  ask again until its sites open. On by default; events
+  `podkop_restart_sites`, `podkop_restart_failed`.
+- The README is short now; the full manual moved to `docs/MANUAL.md`.
+
 ## 1.68.0 — 2026-12-12
 
 Site checks, the kill switch and server choice, from openwrt-main's log of

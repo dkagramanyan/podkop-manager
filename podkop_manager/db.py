@@ -238,7 +238,7 @@ class DB:
         for name in ("traffic", "avoid", "moved", "lists_to_rules", "countries_to_rules", "rules_base", "imported",
                      "rule_keys", "rule_keys_base", "rule_links", "rule_links_base", "keys_synced",
                      "reliability", "server_health", "kuma_token", "heal_probe", "entry_ips",
-                     "router_pending", "pending_version", "last_undone", "watch", "hold", "bad_servers"):
+                     "router_pending", "pending_version", "last_undone", "watch", "hold", "bad_servers", "lists_copy", "auto_restart_at"):
             self.x("DELETE FROM settings WHERE key = ?", f"{name}:{rid}")
         self.x("DELETE FROM routers WHERE id = ?", rid)
 
