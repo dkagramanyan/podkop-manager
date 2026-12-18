@@ -938,13 +938,14 @@ heal_wan() {
 }
 
 # heal_lists: podkop's last list update failed (its lists come through the
-# proxy): once a group works again, update them now, not at the next hour
+# proxy): once a group works again, update them now, not at the next hour.
+# (0.38: also when podkop's check of GitHub failed, not only a download)
 heal_lists() {
   [ -n "$(find "$RUN/heal/lists.t" -mmin -30 2>/dev/null)" ] && return 0
-  logread 2>/dev/null | awk '/Starting lists update/ { f = 0 } /\[error\] Download .* failed/ { f = 1 } END { exit !f }' || return 0
+  case "$(lists_last | cut -f 1)" in failed|partial) ;; *) return 0 ;; esac
   touch "$RUN/heal/lists.t"
   logger -t podkop-agent "self-heal: podkop's lists failed to download; updating them again"
-  setsid sh -c 'sleep 30; podkop list_update' </dev/null >/dev/null 2>&1 9>&- &
+  lists_retry 0 30
 }
 
 # heal_events <plan>

@@ -6,6 +6,9 @@ import time
 from pathlib import Path
 
 HELPER = Path(__file__).resolve().parents[1] / "router/reliability.sh"
+# 0.38: heal_lists reads podkop's last list update with the agent's functions
+LISTS = subprocess.run(["sed", "-n", "/^# --- podkop.s IP lists/,/^# --- watchdog/p", str(HELPER.parent / "podkop-agent")],
+                       capture_output=True, text=True, check=True).stdout
 
 CONFIG = {"outbounds": [
     {"type": "urltest", "tag": "main-urltest-out", "outbounds": ["main-1-out", "main-2-out"],
@@ -21,7 +24,8 @@ CONFIG = {"outbounds": [
 
 STUBS = '''
 . "$1"
-D="$2"; RUN="$D/run"; ETC="$D/etc"; mkdir -p "$RUN" "$ETC"
+D="$2"; RUN="$D/run"; ETC="$D/etc"; mkdir -p "$RUN" "$ETC"; TAB=$(printf '\\t')
+''' + LISTS + '''
 uci() { echo "$RUN/live.json"; }
 config_fp() { cat "$D/fp"; }
 seen_fp() { config_fp; }
@@ -172,7 +176,8 @@ def test_settings_change_and_failed_reload(tmp_path):
 
 def test_failed_lists_are_updated_once_a_group_works(tmp_path):
     r = Router(tmp_path)
-    (tmp_path / "log").write_text("podkop: [info] Starting lists update...\npodkop: [error] Download cloudflare list failed\n")
+    (tmp_path / "log").write_text("podkop: [info] Starting lists update...\npodkop: [error] Download cloudflare list failed\n"
+                                  "podkop: [info] Lists update completed successfully\n")
     r.alive(["youtube-1-out"])
     r.check(); r.now(1500); r.check()
     assert "podkop list_update" in (tmp_path / "spawned").read_text()

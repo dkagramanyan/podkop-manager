@@ -1,6 +1,7 @@
 // reliability.js: part of podkop-manager's web interface (see app.js)
 
 import { updateAgent } from "./agent.js";
+import { listsFrom } from "./model.js";
 import { getRouter, pageHead, seg } from "./shell.js";
 import { S } from "./state.js";
 import { ago, api, confirmDialog, h, icon, longWhen, put, spinner, store, toast } from "./ui.js";
@@ -219,6 +220,7 @@ export async function viewReliability(main, id) {
   const siteCard = () => {
     if (!sites) return null;
     const d = siteDraft || (siteDraft = { enabled: sites.settings.enabled, interval: sites.settings.interval, autoSwitch: sites.settings.auto_switch !== false,
+      autoRestart: sites.settings.auto_restart !== false, restartAfter: sites.settings.restart_after || 600,
       text: Object.fromEntries(Object.keys(sites.rules).map((r) => [r, (sites.settings.domains[r] || []).join(" ")])) });
     const latest = (getRouter(id).sites || sites.latest || {}).rules || {};
     const save = async () => {
@@ -226,7 +228,7 @@ export async function viewReliability(main, id) {
       const domains = {};
       for (const [r, t] of Object.entries(d.text)) { const v = t.split(/[\s,]+/).filter(Boolean); if (v.length) domains[r] = v; }
       try {
-        await api("PUT", `/api/routers/${id}/site-checks`, { enabled: d.enabled, interval: d.interval, auto_switch: d.autoSwitch, domains });
+        await api("PUT", `/api/routers/${id}/site-checks`, { enabled: d.enabled, interval: d.interval, auto_switch: d.autoSwitch, auto_restart: d.autoRestart, restart_after: d.restartAfter, domains });
         siteDraft = null; toast("Site checks saved"); await load();
       } catch (err) { toast(err.message, true); }
       finally { siteSaving = false; if (!left) draw(); }
@@ -252,6 +254,13 @@ export async function viewReliability(main, id) {
         onchange: (e) => { d.autoSwitch = e.target.checked; } }),
         h("span", { class: "col" }, h("span", {}, "Move a rule to another of its servers when its server fails"),
           h("span", {}, "When none of a URLTest rule's sites opens in 2 checks in a row, or its server times out 3 times in 5 minutes in sing-box's log, the router tests each of the rule's servers with the site and moves the rule to the fastest one that opens it, for 30 minutes (in memory only; pinned rules are left alone). podkop's own choice comes back after that, or at once with Back to automatic on Overview."))),
+      h("div", { class: "row" },
+        h("label", { class: "check" }, h("input", { type: "checkbox", checked: d.autoRestart, disabled: siteSaving,
+          onchange: (e) => { d.autoRestart = e.target.checked; draw(); } }), "Restart podkop when a rule's sites do not open for"),
+        h("select", { class: "input", "aria-label": "Minutes before podkop is restarted", disabled: siteSaving || !d.autoRestart,
+          onchange: (e) => { d.restartAfter = Number(e.target.value); } },
+          [300, 600, 900, 1800].map((v) => h("option", { value: v, selected: v === d.restartAfter }, `${v / 60} min`)))),
+      h("p", { class: "small muted" }, "Only while another rule's sites open (when every rule fails, the line is the likely cause), not for pinned rules, and at most once an hour. A rule that a restart did not bring back does not restart podkop again until its sites open."),
       Object.keys(sites.rules).length ? table(["Rule", "Sites (empty: its first domain)", "Last check"], Object.keys(sites.rules).map((r) => [
         h("span", { class: "mono" }, r),
         h("input", { class: "input mono", value: d.text[r] || "", disabled: siteSaving, "aria-label": `Sites of ${r}`,
@@ -263,6 +272,31 @@ export async function viewReliability(main, id) {
   };
   // Self-heal: a URLTest group whose own servers all fail borrows working
   // servers on the router and the probe runs; sections switched off are left alone.
+  // podkop's IP lists (agent 0.38): the last update, the copies, what was put back
+  const listsCard = () => {
+    const rt = getRouter(id);
+    const ls = (rt.status || {}).lists;
+    const caps = ((rt.status || {}).agent || {}).capabilities || [];
+    const head = h("div", { class: "col" }, h("h2", {}, "podkop's IP lists"),
+      h("p", { class: "small muted" }, "podkop loads the subnets of its community lists (Telegram, Meta, Discord, the hosting lists, …) from GitHub at every start and then on its schedule. A start empties them, so a start without GitHub leaves those rules without their subnets. The router keeps a copy of the last lists that loaded (in memory), this manager keeps one too; when an update fails or hangs the copy goes back in (only if podkop's lists are short of it) and podkop's update is tried again after 10 min, then less often. With no copy the router downloads the lists itself: from GitHub, else from the jsDelivr mirrors of the same files."));
+    if (!caps.includes("lists")) return h("section", { class: "card pad stack", "aria-label": "IP lists" }, head,
+      h("div", { class: "row" }, h("span", { class: "small muted" }, "Needs podkop-agent 0.38.0 or newer on the router."),
+        h("button", { class: "btn", onclick: () => updateAgent(id, load) }, "Update agent")));
+    if (!ls) return h("section", { class: "card pad stack", "aria-label": "IP lists" }, head, h("p", { class: "small muted" }, "Not read yet (the router looks every minute while podkop runs)."));
+    const STATE = { ok: ["ok", "Loaded"], partial: ["warn", "Some lists failed"], failed: ["bad", "GitHub or DNS did not answer"],
+      hung: ["bad", "The update hung"], running: ["accent", "Updating"], none: ["gray", "No update in the router's log"] };
+    const [cls, text] = STATE[ls.state] || ["gray", ls.state];
+    const copy = (c) => (c ? `${c.count.toLocaleString()} subnets, ${longWhen(c.t)}` : "none");
+    const rows = [
+      ["Last update", h("span", { class: "row", style: "gap: 8px" }, h("span", { class: `pill ${cls}` }, text), ls.run ? h("span", { class: "small muted" }, ls.run) : null)],
+      ["Router's copy", ls.copy ? `${copy(ls.copy)}${ls.copy.from === "manager" ? " (sent by this manager)" : ls.copy.from !== "router" ? ` (downloaded from ${ls.copy.from})` : ""}` : "none (after a reboot until an update works)"],
+      ["This manager's copy", rt.lists_copy ? `${copy(rt.lists_copy)}${ls.key && rt.lists_copy.key !== ls.key ? " (for other list settings: not used)" : ""}` : "none yet"],
+    ];
+    if (ls.restored) rows.push(["Put back", `${ls.restored.count.toLocaleString()} subnets from ${listsFrom(ls.restored.from)}, ${ago(ls.restored.t)}`]);
+    if (ls.next_try) rows.push(["Next update here", longWhen(ls.next_try)]);
+    return h("section", { class: "card pad stack", "aria-label": "IP lists" }, head,
+      table(["", "Now"], rows));
+  };
   const healCard = () => {
     if (!heal) return null;
     if (!heal.supported) return h("section", { class: "card pad stack" }, h("h2", {}, "Self-heal"),
@@ -433,7 +467,7 @@ export async function viewReliability(main, id) {
     kids[1].after(tabs);
     if (tab !== "checks") for (const k of kids.slice(2)) k.remove();
     else if (switches?.rules?.length) tabs.after(switchesCard());
-    put(page, content, tab === "checks" ? null : [siteCard(), healCard(), ipv6Card(), dnsCard(),
+    put(page, content, tab === "checks" ? null : [siteCard(), listsCard(), healCard(), ipv6Card(), dnsCard(),
       h("section", { class: "card pad stack" }, disclose("settings", "Monitoring and recovery settings", settingsForm)),
       h("section", { class: "card pad stack" }, disclose("kuma", "Uptime Kuma integration", [
         h("p", {}, "Use a Kuma Webhook notification with its default JSON body. Events are correlated with router checks; notifications alone never trigger proxy changes."),

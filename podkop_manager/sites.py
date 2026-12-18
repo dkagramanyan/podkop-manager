@@ -12,8 +12,12 @@ from __future__ import annotations
 
 import re
 
-DEFAULTS = {"enabled": True, "interval": 60, "domains": {}, "auto_switch": True}
+DEFAULTS = {"enabled": True, "interval": 60, "domains": {}, "auto_switch": True, "auto_restart": True, "restart_after": 600}
 INTERVALS = (30, 60, 120, 300, 600)
+# restarting podkop (1.69): a rule whose sites have not opened for restart_after
+# seconds while another rule's do (a stuck sing-box, podkop's IP lists gone)
+RESTART_AFTERS = (300, 600, 900, 1800)
+RESTART_PAUSE = 3600     # s between two such restarts of one router
 PER_RULE = 3          # sites a rule may be given
 AUTO = 1              # sites taken from a rule by itself: its first domain (often the site itself;
                       # later ones are often CDN names without a site, e.g. facebook.net)
@@ -88,11 +92,13 @@ def settings(value: dict) -> dict:
     if not isinstance(value, dict) or set(value) - set(DEFAULTS):
         raise ValueError("unknown site check setting")
     out = dict(DEFAULTS, **value)
-    for k in ("enabled", "auto_switch"):
+    for k in ("enabled", "auto_switch", "auto_restart"):
         if not isinstance(out[k], bool):
             raise ValueError(f"{k} must be true or false")
     if out["interval"] not in INTERVALS or isinstance(out["interval"], bool):
         raise ValueError(f"interval must be one of {', '.join(map(str, INTERVALS))} seconds")
+    if out["restart_after"] not in RESTART_AFTERS or isinstance(out["restart_after"], bool):
+        raise ValueError(f"restart_after must be one of {', '.join(map(str, RESTART_AFTERS))} seconds")
     doms = out["domains"]
     if not isinstance(doms, dict) or len(doms) > 64:
         raise ValueError("domains must be {rule: [site names]}")

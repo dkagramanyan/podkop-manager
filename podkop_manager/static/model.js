@@ -200,6 +200,9 @@ export const EVENT_TEXT = {
   server_up: (d) => `${d.section}: watched server ${d.name} answers again${d.down_for ? ` after ${Math.round(d.down_for / 60)} min` : ""}`,
   server_switched: (d) => `${d.section}: ${d.from_name || d.from} ${d.reason === "test" ? "failed podkop's test" : `did not open ${d.site}`}; switched to ${d.to_name || d.to}${d.held ? ", held there" : ` for ${Math.round((d.lease || 1800) / 60)} min`}`,
   group_degraded: (d) => `${d.section}: its servers keep failing real connections (${d.bursts} bursts in ${d.minutes} min: ${(d.servers || []).join(", ")})`,
+  lists_restored: (d) => `podkop's IP lists did not download (${LISTS_WHY[d.why] || d.why}); ${d.count} subnets put back from ${listsFrom(d.from)}`,
+  podkop_restart_sites: (d) => `Sites of ${(d.rules || []).join(", ")} did not open for ${d.minutes} min while other rules worked; podkop restarted`,
+  podkop_restart_failed: (d) => `podkop could not be restarted for ${(d.rules || []).join(", ")}: ${d.message || ""}`,
   server_bad: (d) => `${d.rule}: ${d.server} failed real connections twice in a day; kept out of the nightly pick and of moves for 7 days`,
   server_switch_ended: (d) => `${d.section}: back to automatic choice${d.reason === "time" ? "" : d.reason === "asked" ? " (asked)" : " (its servers were reloaded)"}`,
   watched: (d) => (d.servers ? `${plural(d.servers, "server")} watched` : "No server watched"),
@@ -252,6 +255,9 @@ export const EVENT_TEXT = {
   schedule_cancelled: (d) => (d.to_draft ? `Scheduled change #${d.version} put back into the draft` : `Scheduled change #${d.version} cancelled`),
   schedule_failed: (d) => `Scheduled change #${d.version} not applied: ${d.message}`,
 };
+export const listsFrom = (src) => ({ manager: "the manager's copy", router: "the router's copy" })[src] || `a download from ${src}`;
+export const LISTS_WHY = { failed: "GitHub or DNS did not answer", partial: "some lists failed", hung: "the update hung" };
+
 export const EVENT_DOT = {
   applied: "ok", podkop_up: "ok", reverted: "bad", revert_failed: "bad", apply_interrupted: "bad", podkop_down: "bad", recovery_failed: "bad",
   recovery_gave_up: "bad", change_not_applied: "bad", probe_failed: "bad", router_offline: "bad", router_online: "ok", clash_api_silent: "bad", group_stuck: "warn", agent_stuck: "bad", agent_ok: "ok", fds_high: "bad", fds_ok: "ok", safe_mode: "bad", safe_mode_confirmed: "warn", safe_mode_off: "ok", protect_refused: "bad", sentinel_restart: "warn", vpn_down: "bad", vpn_up: "ok", settings_on: "ok", settings_failed: "bad", vpn_restart: "warn", strict_closed: "bad", strict_open: "ok", probe_apply_failed: "bad", probe_not_started: "bad", keys_sync_failed: "bad", recovered: "warn", pin_dropped: "warn",
@@ -261,6 +267,7 @@ export const EVENT_DOT = {
   agent_upgraded: "ok", agent_upgrade_failed: "bad", scheduled: "accent", schedule_failed: "bad",
   pinned: "accent", pin_cleared: "accent", pin_restored: "accent",
   server_down: "bad", server_up: "ok", server_switched: "warn", server_switch_ended: "accent", server_bad: "warn", group_degraded: "warn",
+  lists_restored: "warn", podkop_restart_sites: "warn", podkop_restart_failed: "bad",
 };
 
 export function serverName(section, tag) {
