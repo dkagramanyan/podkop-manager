@@ -23,21 +23,32 @@ Needs Docker with the compose plugin.
 ```sh
 git clone https://github.com/dkagramanyan/podkop-manager
 cd podkop-manager
-cp .env.example .env && chmod 600 .env   # set your login and password in it
+cp .env.example .env && chmod 600 .env   # set your login, password and time zone (TZ) in it
 docker compose up -d --build
 ```
 
 Open `http://<server>:8080`. Everything you set lives in `.env`: the port,
-the web login and password. After changing
-it: `docker compose up -d`. Update: `git pull && docker compose up -d --build`.
+the web login and password, the time zone. After changing
+it: `docker compose up -d`. `TZ` is the clock of the nightly probe, the
+quiet hours, the daily summary and the keys' reset times; the pages say
+"Server time" beside such a time when your browser's clock differs.
+Update: `git pull && docker compose up -d --build` (see
+[Going back after an update](#going-back-after-an-update)).
 Data (database, SSH keys) is in the `podkop-manager_data` volume; a copy of
-it is saved there daily (the last 14 kept, listed and downloadable under
-**Settings → Backup**). Logs: `docker compose logs -f`. `GET /health` answers
+it, without the stored logs, is saved there daily (the last 14 kept, listed
+and downloadable under **Settings → Backup**); a notification says when that
+fails. Those copies are lost with the volume or the disk: keep one on
+another machine. Logs: `docker compose logs -f`. `GET /health` answers
 without a login (Docker's health check uses it: `docker compose ps` shows
 *unhealthy* when the interface stops answering). Behind a reverse proxy with
 HTTPS set `PODKOP_MANAGER_HTTPS=1` in `.env`, so the login cookie is sent
-over HTTPS only. Ten wrong logins from one address lock it out for ten
-minutes.
+over HTTPS only. If the proxy runs on this server, also set
+`PODKOP_MANAGER_BIND=127.0.0.1`: the port is open on every address of the
+server otherwise, past the proxy. (A proxy in a Docker bridge network does
+not reach 127.0.0.1; close the port with a firewall there.) Ten wrong logins
+from one address lock it out for ten minutes. With
+`PODKOP_MANAGER_HTTPS=1` that is the address the proxy reports, and fifty
+wrong logins through one proxy lock out everybody behind it.
 
 Router agents are updated separately. After updating Manager, open
 **Settings → Update agent** (also available in **Connection health**) and
@@ -60,6 +71,32 @@ For an already paired router, the command for this release is:
 ```sh
 wget -qO /tmp/podkop-install.sh https://github.com/dkagramanyan/podkop-manager/releases/download/v1.47.0/install.sh && sh /tmp/podkop-install.sh --upgrade --release v1.47.0
 ```
+
+### Going back after an update
+
+Before an update, **Settings → Backup → Download backup** and keep the file
+on another machine. To go back to the version you had (its tag is in
+[CHANGELOG.md](../CHANGELOG.md)):
+
+```sh
+git checkout v1.70.0                     # the version before the update
+docker compose up -d --build
+```
+
+Then **Settings → Backup → Restore…** with that file. Routers keep the agent
+they have. The next update starts with `git checkout main`.
+
+### Outside Russia
+
+A few defaults suit a line in Russia. Elsewhere, look at these:
+
+- `TZ` in `.env`: the example has `Europe/Moscow`.
+- A rule with the YouTube list that takes links from the probe starts with
+  **YouTube region** set to *RU, no ads*: only servers where YouTube sees
+  Russia are taken. In the rule's probe parameters choose *Any, video plays*
+  or another country.
+- **Global settings → DNS → Bootstrap server** is podkop's own default,
+  77.88.8.8 (Yandex); any other resolver you trust will do.
 
 ## Add a router
 
@@ -266,8 +303,14 @@ that already runs there are taken into **Keys and usage** and the rules.
   parameters), download it, import a file (one from here or podkop's
   `/etc/config/podkop`) and load any saved config into a router's draft.
 - **Settings → Backup**: the whole manager in one file (routers, keys, rules,
-  configs, history, SSH keys), and **Restore…** on a new server. Keep the file
-  private.
+  configs, history, SSH keys; not the stored logs), and **Restore…** on a new
+  server. Keep the file private: it is not encrypted.
+- **Settings → Keep logs for** (1, 3, 7 or 14 days; 14 unless you change it):
+  the routers' log lines and the connection errors stored here name the sites
+  people open. At Log level `warn` these are the connections that failed,
+  without the device; `info` and lower record every connection with the
+  device's address. Older lines are deleted every hour, and backups made by
+  1.71 or newer have none.
 - **Keys and usage**: add subscriptions and single links here, and see each
   key's traffic against its limit (from the provider or your own). At 90% it warns, or moves the probe's rules to other keys
   until the reset.
@@ -368,7 +411,8 @@ To correlate Kuma events, create a webhook URL in Connection health. In Kuma,
 add a **Webhook** notification using POST and the default JSON body, then
 attach it to the relevant monitors. Token replacement revokes the old URL.
 Webhook events are observations only: even a replayed notification cannot
-change routing. Notifications and checks are retained for 14 days; recent
+change routing. Notifications are retained as long as the
+logs (**Settings → Keep logs for**), checks for 14 days; recent
 per-server scores cover at most 120 samples in the last 24 hours.
 
 For a useful baseline, keep separate Kuma monitors for the router's LAN

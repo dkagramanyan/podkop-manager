@@ -373,11 +373,24 @@ def tag_rule(tag: str) -> str:
     return tag.split("-", 1)[0] if SERVER_TAG.fullmatch(tag) else ""
 
 
+def bare_link(link: str, loose: bool = False) -> str:
+    """A link without its #name and without what differs between two reads of
+    the same server: the fingerprint, which the manager may change
+    (fix_fingerprint), and a REALITY link's sid and spx, which 3x-ui picks anew
+    for every request. loose: without a REALITY link's sni too (also picked anew
+    when the server has several); two servers behind one address may differ
+    only by it."""
+    link = link.split("#", 1)[0].strip()
+    drop = "fp"
+    if re.search(r"[?&]security=reality(?:&|$)", link):
+        drop = "fp|sid|spx|sni" if loose else "fp|sid|spx"
+    return re.sub(rf"(?<=[?&])(?:{drop})=[^&]*&?", "", link).rstrip("?&")
+
+
 def server_key(link: str) -> str:
-    """One server, however its link is written: without its name (#...) and
-    without the fingerprint the manager may change (fix_fingerprint)."""
-    base, _, query = link.split("#", 1)[0].partition("?")
-    params = sorted(x for x in query.split("&") if x and not x.startswith("fp="))
+    """One server, however its link is written (bare_link, its parameters in any order)."""
+    base, _, query = bare_link(link).partition("?")
+    params = sorted(x for x in query.split("&") if x)
     return base + ("?" + "&".join(params) if params else "")
 
 
