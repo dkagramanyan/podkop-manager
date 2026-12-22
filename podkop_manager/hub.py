@@ -5,6 +5,7 @@ nightly probe schedule, and fan-out of live updates to the browsers."""
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import datetime as dt
 import json
@@ -43,6 +44,8 @@ POLL_SECONDS = 30        # a router's status while someone has the web interface
 POLL_IDLE_SECONDS = 120  # ... and while nobody looks (its events still come at once, on their own stream)
 CALM_CHECKS = 5          # connection checks that found nothing wrong run this many times less often
 FDS_HIGH, FDS_OK = 0.6, 0.4  # sing-box's open files against its limit: reported above, calm again below
+FILL_DELAY = 3           # s after the log stream starts: the lines it missed are looked for
+CLOCK_OFF = 60           # s: a router's clock this far off is a wrong clock, less is the time its answer took
 STUCK_SECONDS = 300      # the router's watchdog (podkop-agent daemon) gave no sign of life for this long
 TRAFFIC_SECONDS = 60     # the router's traffic per server
 EXIT_SECONDS = 3600      # a section's exit IP is looked up again after this long
@@ -127,6 +130,8 @@ class RouterRuntime:
         self.names: dict = {}
         self.names_fp = ""
         self.request_logs = podkop.RequestLogContext()
+        self.fill_task: asyncio.Task | None = None      # looks for the lines the log stream missed
+        self.filled: collections.Counter = collections.Counter()    # those stored by it
         self.config: dict | None = None    # the last config-get
         self.draft: dict | None = None     # summary of the unapplied draft
         self.alert: dict | None = None     # the last change undone on the router
@@ -511,19 +516,27 @@ class Hub:
     def _on_message(self, rt: RouterRuntime, m: dict) -> None:
         typ = m.get("type")
         if typ == "hello":
+            if rt.fill_task:
+                rt.fill_task.cancel()
+            rt.fill_task = self._background(rt, self.fill_logs(rt))
             return
         if typ == "log":
             line = str(m.get("line", ""))
+            # (still on its way when the router's buffer was read: stored from there)
+            if stored := rt.filled[line] > 0:
+                rt.filled[line] -= 1
             line = rt.request_logs.enrich(line)
             p = podkop.parse_log(line)
-            self.db.add_log(rt.id, line, p["source"], p["level"])
+            if not stored:
+                self.db.add_log(rt.id, line, p["source"], p["level"])
             # (an info line is no failure, whatever words it has: "TLS: Initial packet from …";
             # but OpenVPN says at info that the VPN server went silent)
             if (p["level"] in ("warn", "error") or "Inactivity timeout (--ping-" in line) and (observation := reliability.log_observation(line)):
                 self.observe(rt, "router", observation)
                 self._server_error(rt, observation)
                 self._urltest_switch(rt, observation)
-            self.publish({"type": "log", "router_id": rt.id, "line": line, "t": time.time(), **p})
+            if not stored:
+                self.publish({"type": "log", "router_id": rt.id, "line": line, "t": time.time(), **p, "short": podkop.short_log(p)})
             return
         data = {k: v for k, v in m.items() if k not in ("id", "t", "type")}
         if typ == "server_switched":        # the servers' names, for the message and the events list
@@ -549,6 +562,53 @@ class Hub:
         self._notify(rt, typ, data)
         self.publish({"type": "event", "router_id": rt.id, "event": typ, "data": data, "t": m.get("t")})
         rt.wake.set()
+
+    async def fill_logs(self, rt: RouterRuntime) -> None:
+        """After the log stream (re)starts: the lines the router wrote while
+        nobody listened, from its own log buffer. They are stored and shown,
+        nothing else: no alert and no server move for something that is over."""
+        started = time.time()
+        rt.wake.set()
+        await asyncio.sleep(FILL_DELAY)     # logread -f runs by now: no gap between the buffer and the stream
+        while not rt.online or rt.checked < started:      # its clock, time zone and boot time, as they are now
+            await asyncio.sleep(1)
+        try:
+            lines = await rt.agent.call("logs", "5000")
+        except AgentError as e:
+            log.info("log buffer of %s: %s", rt.row["host"], e.message)
+            return
+        if self.routers.get(rt.id) is rt and (count := self.store_missed(rt, lines)):
+            self.publish({"type": "logs_filled", "router_id": rt.id, "count": count})
+
+    def store_missed(self, rt: RouterRuntime, lines: list[str]) -> int:
+        """Stores the lines of the router's buffer that are not stored yet, with the time the router wrote them."""
+        now, status = time.time(), rt.status or {}
+        zone = (status.get("router") or {}).get("utc_offset") or ""
+        off = status.get("clock_off") or 0
+        off = off if abs(off) > CLOCK_OFF else 0
+        # the buffer starts at the router's boot; until its clock is set its lines have an older time
+        boot = rt.checked - status["uptime"] if status.get("uptime") else 0
+        context, rows = podkop.RequestLogContext(), []
+        for raw in lines:
+            line = context.enrich(raw)
+            if (t := podkop.log_time(raw, zone)) is not None:
+                rows.append((min(max(t + off, boot), now), raw, line))
+        if not rows:
+            return 0
+        # the same text twice in one second is two lines: counted, not only looked up
+        have = collections.Counter(podkop.raw_line(r["line"]) for r in self.db.q(
+            "SELECT line FROM logs WHERE router_id = ? AND t >= ?", rt.id, min(r[0] for r in rows) - 86400))
+        oldest, missed = now - self.db.get_setting("log_days", 14) * 86400, []
+        rt.filled = collections.Counter()
+        for t, raw, line in rows:
+            if have[key := podkop.raw_line(raw)] > 0:
+                have[key] -= 1
+            elif t >= oldest:               # (older ones are pruned)
+                p = podkop.parse_log(line)
+                missed.append((t, line, p["source"], p["level"]))
+                rt.filled[raw] += 1
+        self.db.add_logs(rt.id, missed)
+        return len(missed)
 
     # --- config ------------------------------------------------------------------------
     def observe(self, rt: RouterRuntime, source: str, observation: dict) -> None:
@@ -1278,13 +1338,14 @@ class Hub:
         self.jobs.add(task)
         task.add_done_callback(self.jobs.discard)
 
-    def _background(self, rt: RouterRuntime, coro) -> None:
+    def _background(self, rt: RouterRuntime, coro) -> asyncio.Task:
         """A task of the router's, stopped with it."""
         task = asyncio.create_task(coro)
         self.jobs.add(task)
         task.add_done_callback(self.jobs.discard)
         rt.tasks.append(task)
         task.add_done_callback(lambda t: t in rt.tasks and rt.tasks.remove(t))
+        return task
 
     def _follow_job(self, rt: RouterRuntime, vid: int, job: str) -> None:
         task = asyncio.create_task(self._track_job(rt, vid, job))

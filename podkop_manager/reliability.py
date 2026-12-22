@@ -6,6 +6,7 @@ change eligibility. Identities survive URLTest reordering and display renames.
 """
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import math
 import re
@@ -38,6 +39,8 @@ def settings(value: dict) -> dict:
 
 def classify(message: str, code: int = 0) -> str | None:
     s = message.lower()
+    if "no such network interface" in s:     # a VPN rule while its tunnel is down (switched off, say): no server's or DNS's fault
+        return None
     if "fetch rule-set" in s:        # sing-box could not download a community or remote list: it stays stale
         return "lists"
     # the engine's notes about its settings at each start, and a DNS server that is back
@@ -207,36 +210,136 @@ def rank(row: dict, profile: str) -> tuple:
     return penalty, number("median", 1e9)
 
 
-def log_summary(rows: list[dict], names: dict, switches: dict, hour: int = 3600) -> dict:
-    """What a stretch of stored log lines says, as counts: each server's
-    failures (all, UDP of them, per hour), the names that got no DNS answer,
-    how often the DNS server itself failed and the hour with the most
-    failures. rows: stored lines {t, line}; names: tag -> server name;
-    switches: rule -> times podkop's URLTest moved it."""
+# --- Logs: what went wrong (the problems) ------------------------------------------------------------
+
+ACTIVE = 300                 # s since a problem's last line: it goes on
+VPN_START = 60               # s the tunnel may take to come up after it was switched on
+VPN_DEV = "pkvpn"            # the interface of the manager's own VPN (VPN page); other VPNs send no events
+_VARYING = re.compile(r"""\[\d+ [^\]]+\]|'[^']*'|"[^"]*"|[\w-]+(?:\.[\w-]+)+(?::\d+)?|(?:[0-9a-fA-F]*:){2,}[0-9a-fA-F:]*|\d+""")
+_DNS_DOWN = re.compile(r"dns: server (\S+) failed \d+ times in a row|provider DNS does not answer for server (\S+)")
+
+
+def _vpn_title(events: list[dict], last: float, now: float) -> tuple[str, bool]:
+    """What the VPN's events say about failures until last -> (title, is it over)."""
+    changes = []
+    for e in events:
+        d, t = e["data"], e["t"]
+        state = {"vpn_down": "lost its connection", "vpn_up": ""}.get(e["type"], "" if d.get("enabled") else "switched off")
+        try:       # an event that waited for the manager: the router's own time of it
+            t = min(t, dt.datetime.fromisoformat(d.get("agent_time")).timestamp())
+        except (TypeError, ValueError):
+            pass
+        if t <= now:
+            changes.append((t, state))
+    # (just switched on: the failures before its tunnel is up belong to the time before)
+    before = [state for t, state in changes if t + (0 if state else VPN_START) <= last]
+    state = before[-1] if before else ""
+    over = bool(changes) and not changes[-1][1] and (last < changes[-1][0] + VPN_START or now - last >= ACTIVE)
+    if state == "lost its connection":
+        return "The VPN lost its connection", over
+    return f"The VPN {'was' if over else 'is'} {state or 'not connected'}", over
+
+
+def log_problems(rows: list[dict], config: dict, events: list[dict], now: float) -> list[dict]:
+    """What stored warnings and errors (rows: {t, line, level}) say, as a few
+    problems in plain words (Logs): active ones first, then by count. events:
+    the router's VPN events, oldest first; now: the end of the time looked at."""
     from . import podkop       # (podkop imports this module)
-    servers, dns_names, hours = {}, {}, {}
-    dns_outages = provider_silent = 0
-    for r in rows:
-        line = r["line"]
-        # (the engine logs a burst of failed lookups as "15 more exchanges failed", with its last name)
-        if "dns: " in line and (q := re.search(r"(?:(\d+) more )?exchanges? failed .*?for (\S+)\. IN", line)):
-            dns_names[q[2]] = dns_names.get(q[2], 0) + int(q[1] or 1)
-            continue
-        dns_outages += bool(re.search(r"dns: server \S+ failed \d+ times in a row", line))
-        provider_silent += "provider DNS does not answer" in line      # its fallback pauses for a minute
-        obs = log_observation(line)
-        if not obs or obs["kind"] != "transport" or not podkop.SERVER_TAG.fullmatch(obs["scope"]):
-            continue
-        h = int(r["t"] // hour * hour)
-        s = servers.setdefault(obs["scope"], {"tag": obs["scope"], "name": names.get(obs["scope"], obs["scope"]),
-                                              "failures": 0, "udp": 0, "hours": {}})
-        s["failures"] += 1
-        s["udp"] += "listen packet" in line
-        s["hours"][h] = s["hours"].get(h, 0) + 1
-        hours[h] = hours.get(h, 0) + 1
-    worst = max(hours.items(), key=lambda x: x[1]) if hours else None
-    return {"servers": sorted(servers.values(), key=lambda x: -x["failures"]),
-            "switches": dict(sorted(switches.items(), key=lambda x: -x[1])),
-            "dns_names": dict(sorted(dns_names.items(), key=lambda x: -x[1])),
-            "dns_outages": dns_outages, "dns_provider_silent": provider_silent,
-            "worst_hour": {"t": worst[0], "failures": worst[1]} if worst else None}
+    rules = {s["name"]: s.get("options") or {} for s in config.get("sections", []) if s.get("type") != "settings"}
+    links, names = podkop.tag_links(config), podkop.tag_names(config)
+    found: dict[tuple, dict] = {}
+
+    def count(key: tuple, t: float, site: str | None = None, n: int = 1) -> dict:
+        x = found.get(key)
+        if x is None:
+            x = found[key] = {"count": 0, "first": t, "last": t, "names": {}, "hours": {}, "udp": 0}
+        x["count"] += n
+        x["first"], x["last"] = min(x["first"], t), max(x["last"], t)
+        h = int(t // 3600 * 3600)
+        x["hours"][h] = x["hours"].get(h, 0) + n
+        if site:
+            x["names"][site] = x["names"].get(site, 0) + n
+        return x
+
+    def site(r: dict | None) -> str | None:
+        return r["what"].rpartition(":")[0] or r["what"] if r and r["what"] and r["what"] != "UDP traffic" else None
+
+    for row in rows:
+        line, t = row["line"], row["t"]
+        p = podkop.parse_log(line)
+        r = podkop.log_reason(p)
+        if r and r["vpn"]:
+            count(("vpn", r["via"]), t, site(r))
+        elif m := podkop.DNS_FAILED.search(line):     # (a burst is logged once, with its last name)
+            count(("dns_name", m[1]), t, m[4], int(m[2] or 1))
+        elif m := _DNS_DOWN.search(line):
+            x = count(("dns_server", m[1] or m[2]), t)
+            x["silent"] = x.get("silent") or bool(m[2])
+        elif (r and (tag := r["tag"]) and tag != "direct-out" and classify(line) == "transport"
+              and (rule := links.get(tag, ("",))[0] or podkop.tag_rule(tag) or (tag[:-4] if tag[:-4] in rules else ""))):
+            x = count(("server", rule, tag), t, site(r))
+            x["udp"] += "listen packet" in line
+        elif p["level"] == "error":
+            msg = podkop.raw_line(p["msg"])
+            x = count(("other", p["source"], _VARYING.sub("\0", msg)), t, site(r))
+            x["sample"], x["reason"] = msg, r
+
+    out = []
+    for (kind, *key), x in found.items():
+        rule = tag = server = page = None
+        detail, over = "", False
+        if kind == "vpn":
+            rule = key[0]
+            own = rules.get(rule, {}).get("interface", VPN_DEV) == VPN_DEV
+            title, over = _vpn_title(events if own else [], x["last"], now)
+            detail = f"Sites of rule {rule} {'did' if over else 'do'} not open."
+            q, page = f"{rule}-", "vpn" if own else "rules"
+        elif kind == "dns_name":
+            rule, q = _resolver_rule(key[0]), f"dns: server {key[0]}: "
+            title = f"No DNS answer for {next(iter(x['names'])) if len(x['names']) == 1 else str(len(x['names'])) + ' site names'}"
+            detail = "A site does not open without a DNS answer." + (f" These are sites of rule {rule}." if rule else "")
+            page = "rules" if rule else None
+        elif kind == "dns_server":
+            rule, q = _resolver_rule(key[0]), f"server {key[0]}"
+            title = ("The DNS server and the provider's DNS did not answer" if x["silent"]
+                     else f"The DNS server{f' of rule {rule}' if rule else ''} did not answer")
+            detail = "A site does not open without a DNS answer." if x["silent"] else ""
+            page = "rules" if rule else None
+        elif kind == "server":
+            rule, tag = key
+            q = tag
+            if rules.get(rule, {}).get("connection_type") == "vpn":
+                tag, page, title = None, "vpn", "Connections through the VPN failed"
+                detail = f"Some sites of rule {rule} did not open."
+            else:
+                server, page = names.get(tag), "usage"
+                title = f"Connections through server {server or tag} failed"
+                users = [rule] + [n for n, o in rules.items() if podkop.same_servers(o) == rule]
+                detail = f"Some sites of rule{'s' if len(users) > 1 else ''} {', '.join(users)} did not open."
+        else:
+            source, text = key
+            r = x["reason"] or {}
+            q = max(text.split("\0"), key=len)[:80].strip()
+            via = r.get("via")
+            rule = links.get(via, ("",))[0] or podkop.tag_rule(via or "") or (via if via in rules else None)
+            if r and " closed: " in x["sample"]:
+                title = f"Open connections were cut: {r['why']}"
+            elif via:
+                title = f"{'Direct connections' if via == 'direct' else f'Connections through {names.get(via, via)}'} failed: {r['why']}"
+            else:
+                said = re.sub(r"^(?:\[\d+ [^\]]+\]|\W)+", "", x["sample"])
+                title = {"sing-box": "", "vpn": "OpenVPN: "}.get(source, f"{source}: " if source else "") + (said if len(said) <= 120 else said[:119] + "…")
+            page = "vpn" if source == "vpn" or rule and rules.get(rule, {}).get("connection_type") == "vpn" else "rules" if rule else None
+        worst = max(x["hours"].items(), key=lambda h: h[1])
+        out.append({"kind": kind, "title": title, "detail": detail, "rule": rule, "tag": tag, "server": server,
+                    "count": x["count"], "first": x["first"], "last": x["last"], "active": not over and now - x["last"] < ACTIVE,
+                    "names": dict(sorted(x["names"].items(), key=lambda n: -n[1])[:10]),
+                    "worst_hour": {"t": worst[0], "count": worst[1]}, "udp": x["udp"], "q": q, "page": page})
+    out.sort(key=lambda p: (not p["active"], -p["count"]))
+    others = [p for p in out if p["kind"] == "other"][10:]
+    return [p for p in out if p not in others]
+
+
+def _resolver_rule(server: str) -> str | None:
+    """The rule whose own DNS server this is (sing-box's name of it)."""
+    return server.removesuffix("-domain-resolver") if server.endswith("-domain-resolver") else None
