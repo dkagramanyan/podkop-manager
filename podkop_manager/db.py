@@ -542,6 +542,16 @@ class DB:
             "SELECT config FROM versions WHERE router_id = ? AND state = 'applied' AND config IS NOT NULL "
             "ORDER BY id DESC LIMIT ?", rid, limit)]
 
+    def config_changes(self, rid: int, since: float) -> list[tuple]:
+        """(when it was done, config) of the router's applied versions, oldest first, from the last one before since on."""
+        rows = self.q("SELECT t, config, details FROM versions WHERE router_id = ? AND state = 'applied' AND t >= coalesce("
+                      "(SELECT max(t) FROM versions WHERE router_id = ? AND state = 'applied' AND t < ?), 0) ORDER BY t, id", rid, rid, since)
+        out = []
+        for r in rows:
+            d = json.loads(r["details"] or "null") or {}
+            out.append((r["t"] + (_seconds(d.get("started"), d.get("finished")) or 0), json.loads(r["config"])))
+        return out
+
     # --- keys: subscriptions (the probe's keys) and single links, with usage ---------------
     def keys(self, rid: int) -> list[dict]:
         rows = self.q("SELECT * FROM keys WHERE router_id = ? ORDER BY kind DESC, id", rid)

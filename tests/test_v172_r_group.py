@@ -1,8 +1,10 @@
 """1.72.0, Logs: which problem a line belongs to (review of the grouping)."""
+import copy
 import time
 
 import pytest
-from test_v172_server import DOWN, NO_IF, OFF, PAUSED, SERVER, SITE, VPN_OPEN, T, _client, _problems
+import test_web
+from test_v172_server import CFG, DOWN, NO_IF, OFF, PAUSED, SERVER, SITE, VPN_OPEN, T, _client, _problems
 
 
 @pytest.mark.parametrize("reason,cause", [
@@ -46,3 +48,36 @@ def test_the_newest_problem_has_its_lines_among_very_many(tmp_path):
         found = {p["title"]: p["key"] for p in c.get("/api/routers/1/logs/problems").json()["problems"]}
         rows = c.get("/api/routers/1/logs", params={"problem": found["Sites opened directly do not answer"], "since": t - 60}).json()
         assert [r["line"] for r in rows] == [direct]
+
+
+def test_a_server_that_was_replaced_is_not_said_of_its_successor(tmp_path, monkeypatch):
+    """The self-heal puts another server in the place (the tag) of the one that failed."""
+    now = time.time()
+    line = SERVER.format("a.example.com", "main-1-out", "a.example.com")
+    new = copy.deepcopy(CFG)
+    new["sections"][2]["options"]["urltest_proxy_links"] = ["vless://u@s3.example.com:443#City 3", "vless://u@s1.example.com:443#City 1"]
+    monkeypatch.setattr(test_web.FakeRouter, "config", {"config": new, "fingerprint": "fp"}, raising=False)
+    with _client(tmp_path) as c:
+        def fail(t, text=line):
+            c.db.add_logs(1, [(t, text, "sing-box", "error")])
+
+        def change(t, config, state="applied"):
+            c.db.update_version(c.db.add_version(1, config, [], "", "fp"), t=t, state=state,
+                                details={"started": "2026-12-22T10:00:00Z", "finished": "2026-12-22T10:00:40Z"})
+
+        def titles():
+            return sorted(p["title"] for p in c.get("/api/routers/1/logs/problems").json()["problems"])
+
+        fail(now - 1990)
+        assert titles() == ["Server City 3 of rule main does not answer"]             # no change known: the settings of now
+        change(now - 90000, CFG)
+        change(now - 2000, new)                                                       # (it took 40 s)
+        change(now - 1995, new, "reverted")
+        assert titles() == ["Server City 1 of rule main does not answer"]
+        fail(now - 60, line.replace("main-1-out", "main-2-out"))                      # the same server in its new place
+        assert titles() == [f"Server City 1 of rule main does not answer (main-{i}-out)" for i in (1, 2)]
+        fail(now - 50)
+        assert titles() == ["Server City 1 of rule main does not answer", "Server City 3 of rule main does not answer"]
+        c.db.x("DELETE FROM versions WHERE t < ?", now - 80000)
+        c.db.x("DELETE FROM logs WHERE t > ?", now - 100)
+        assert titles() == ["Server main-1-out of rule main does not answer"]         # which one is not known

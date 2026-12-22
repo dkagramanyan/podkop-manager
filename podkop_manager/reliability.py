@@ -293,13 +293,13 @@ def problem_key(p: dict) -> str | None:
     return x and "|".join(x[0])
 
 
-def log_problems(rows: list[dict], config: dict, events: list[dict], now: float) -> list[dict]:
+def log_problems(rows: list[dict], config: dict, events: list[dict], now: float, changes: list[tuple] = ()) -> list[dict]:
     """What stored warnings and errors (rows: {t, line, level}) say, as a few
     problems in plain words (Logs): active ones first, then by count. events:
-    the router's VPN events, oldest first; now: the end of the time looked at."""
+    the router's VPN events, oldest first; now: the end of the time looked at;
+    changes: (when, config) of the applied ones, oldest first."""
     from . import podkop       # (podkop imports this module)
     rules = {s["name"]: s.get("options") or {} for s in config.get("sections", []) if s.get("type") != "settings"}
-    links, names = podkop.tag_links(config), podkop.tag_names(config)
     found: dict[tuple, dict] = {}
     for row in rows:
         t, p = row["t"], podkop.parse_log(row["line"])
@@ -354,6 +354,9 @@ def log_problems(rows: list[dict], config: dict, events: list[dict], now: float)
             page = "vpn" if whose == "vpn" else None
         else:         # connections that did not open, or were cut: through a server, of a rule, direct ones
             kind = "server" if what == "open" and whose not in ("", "direct") else "other"
+            # the servers of that time: a change (self-heal) puts another one under the same tag
+            used = config if not changes or changes[-1][0] <= x["last"] else next((c for t, c in reversed(changes) if t <= x["last"]), {})
+            links, names = podkop.tag_links(used), podkop.tag_names(used)
             tag = whose if podkop.SERVER_TAG.fullmatch(whose) else f"{whose}-out"
             if tag in links or tag == whose:
                 rule, server, page = links.get(tag, ("",))[0] or podkop.tag_rule(tag), names.get(tag), "usage"
@@ -380,6 +383,10 @@ def log_problems(rows: list[dict], config: dict, events: list[dict], now: float)
                     "count": x["count"], "first": x["first"], "last": x["last"], "active": not over and now - x["last"] < ACTIVE,
                     "names": dict(sorted(x["names"].items(), key=lambda n: -n[1])[:10]),
                     "worst_hour": {"t": worst[0], "count": worst[1]}, "udp": x["udp"], "page": page})
+    titles = [p["title"] for p in out]
+    for p in out:         # one server that had two places
+        if p["tag"] and titles.count(p["title"]) > 1:
+            p["title"] += f" ({p['tag']})"
     out.sort(key=lambda p: (not p["active"], -p["count"]))
     texts = [p for p in out if p["key"].startswith("text|")]       # (of these there is no end)
     return [p for p in out if p not in texts[10:]]

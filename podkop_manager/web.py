@@ -483,7 +483,8 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
         events = [dict(e, data=json.loads(e["data"])) for e in db.q(
             "SELECT t, type, data FROM events WHERE router_id = ? AND type IN ('vpn', 'vpn_down', 'vpn_up') ORDER BY id", rid)]
         return {"since": since, "until": until, "lines": len(rows), "switches": switches,
-                "problems": reliability.log_problems(rows, (rt.config or {}).get("config") or {}, events, min(until, time.time()))}
+                "problems": reliability.log_problems(rows, (rt.config or {}).get("config") or {}, events, min(until, time.time()),
+                                                     db.config_changes(rid, since))}
 
     @app.get("/api/routers/{rid}/logs.txt", dependencies=[api])
     def logs_text(rid: int, q: str = "", source: str = "", level: str = "",
