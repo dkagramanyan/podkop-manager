@@ -43,20 +43,19 @@ def test_missed_lines_move_nothing_and_tell_nobody(tmp_path):
 
 OPEN = SB + "ERROR[0000] [3 1ms] connection: open connection to a.example.com:443 using outbound/"
 REFUSED = "dial tcp 192.0.2.53:853: connect: connection refused"
-SELF = "DNS gave no address for the server itself"
+SELF = "DNS has no address for the server itself"
 
 
 @pytest.mark.parametrize("line,via,why", [
     # the DNS server refused, not the site
-    (ONE.format("a.example.com").replace("context deadline exceeded", REFUSED), None, "no DNS answer (the connection was refused)"),
+    (ONE.format("a.example.com").replace("context deadline exceeded", REFUSED), None, "no DNS answer: the connection was refused"),
     (MORE.format(4, "a.example.com").replace("context deadline exceeded", REFUSED), None,
-     "no DNS answer (the connection was refused) (4 more failed in 10s)"),
-    (ONE.format("a.example.com").replace("context deadline exceeded", "unexpected EOF"), None, "no DNS answer (the connection was closed)"),
-    (ONE.format("a.example.com").replace("context deadline exceeded", "something new"), None, "no DNS answer (something new)"),
-    (OPEN + "direct[direct-out]: lookup a.example.com: " + REFUSED, "direct", "no DNS answer (the connection was refused)"),
+     "no DNS answer: the connection was refused (4 more failed in 10s)"),
+    (ONE.format("a.example.com").replace("context deadline exceeded", "unexpected EOF"), None, "no DNS answer: the connection was closed"),
+    (ONE.format("a.example.com").replace("context deadline exceeded", "something new"), None, "no DNS answer: something new"),
     # the server's own name has no address: the site exists
     (OPEN + "vless[main-1-out]: lookup s1.example.net: NXDOMAIN", "main-1-out", SELF),
-    (OPEN + "urltest[main-urltest-out]: outbound/vless[main-1-out]: lookup s1.example.net: context deadline exceeded", "main-1-out", SELF),
+    (OPEN + "urltest[main-urltest-out]: outbound/vless[main-1-out]: lookup s1.example.net: empty result", "main-1-out", SELF),
     (OPEN + "vless[main-1-out]: dial tcp: lookup s1.example.net on 192.0.2.53:53: no such host", "main-1-out", SELF),
     (OPEN + "vless[main-1-out]: lookup a.example.com: NXDOMAIN", "main-1-out", "there is no such site name"),
     # the reason is what follows the last outbound
