@@ -278,6 +278,7 @@ RUN="$1/run"; ETC="$1/etc"; D="$1"; mkdir -p "$RUN" "$ETC"; TAB=$(printf '\t')
 reply() { printf '%s\n' "$1"; exit 0; }
 fail() { echo "$1: $2" >&2; exit 1; }
 event() { echo "$1 $2" >> "$D/events"; }
+logger() { :; }
 flock() { [ "$1" = 6 ] || [ ! -f "$D/applying" ]; }
 uci() { echo "$D/sb.json"; }
 config_json() { echo '{"sections": [{"name": "main", "options": {"proxy_config_type": "urltest"}}, {"name": "one", "options": {"proxy_config_type": "url"}}]}'; }
