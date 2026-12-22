@@ -4,9 +4,11 @@ import re
 import time
 
 import pytest
-from playwright.sync_api import expect
-from test_v172_page import VPN_OFF, line, logs, problem, web  # noqa: F401
-from test_v172_server import OFF, ON, ONE, VPN_OPEN, T, _problems
+
+pytest.importorskip("playwright.sync_api")
+from playwright.sync_api import expect  # noqa: E402
+from test_v172_page import VPN_OFF, line, logs, problem, web  # noqa: E402, F401
+from test_v172_server import OFF, ON, ONE, VPN_OPEN, T, _problems  # noqa: E402
 
 SITES = [f"n{i}.example" for i in range(6)]
 LINES_OF_VPN = "[aria-label='Show lines: The VPN is switched off']"
