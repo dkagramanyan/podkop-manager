@@ -270,7 +270,15 @@ that already runs there are taken into **Keys and usage** and the rules.
   only the country they see is checked (left out where they are not
   offered); whether one of them dislikes an address shows only after a
   login.
-- **Support report** (**Logs**): versions, state, settings, recent changes,
+- **Logs** starts with the **Problems** of the chosen time (last hour,
+  24 hours, 7 days or your own from and to): what does not work in plain
+  words, since when, how many times and for which sites. **Show lines** shows
+  only the lines of that problem, the button next to it opens the page where
+  it can be fixed. The lines below have the same time. The same error again
+  within 5 minutes is one row with a count; a click on a row shows the whole
+  line as the router wrote it. New lines wait below while you read. **More**
+  has the download, the support report and the router's own log, read now.
+- **Support report** (**Logs → More**): versions, state, settings, recent changes,
   events and the router's log in one text file. Servers become host-1,
   host-2…; ids, keys, passwords and subscription addresses are taken out.
   The rules' own domains stay: read it before you send it.
