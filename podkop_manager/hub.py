@@ -151,10 +151,11 @@ class RouterRuntime:
         self.undone: dict | None = None             # the last change from the web that did not stay: {version, state, message, t}
         self.sites: dict = {}                       # the last site check: {t, interval, rules: {rule: verdict}} or {error, t}
         self.site_wake = asyncio.Event()            # its settings changed: check now
-        self.site_fails: dict[str, int] = {}        # rule -> site checks in a row in which none of its sites opened
+        self.site_fails: dict[str, int] = {}        # rule -> site checks in a row that failed through its servers (its sites, or a segment's)
         self.recent_bad: dict[str, float] = {}      # sing-box tag -> its last burst of errors
         self.rule_bursts: dict[str, list] = {}      # rule -> [(time, tag)] bursts on its servers
         self.degraded_at: dict[str, float] = {}     # rule -> its last group_degraded event
+        self.not_moved_at: dict[str, float] = {}    # rule -> its last server_not_moved event
         self.site_skip: dict[str, set] = {}         # rule -> auto-picked sites that failed by themselves (not tried again)
         self.site_alone: dict[tuple, int] = {}      # (rule, site) -> rounds in a row it failed by itself
         self.server_errors: dict[str, list] = {}    # server -> times of its timeouts in sing-box's log, with the destination
@@ -177,6 +178,11 @@ class RouterRuntime:
                 "draft": self.draft, "alert": self.alert, "usage": self.usage, "exits": self.exits,
                 "connection_check": self.connection_check, "scheduled": self.scheduled, "undone": self.undone,
                 "sites": self.sites, "lists_copy": self.lists_copy}
+
+
+def _safe_mode(rt: RouterRuntime) -> bool:
+    """The router runs plain podkop: nothing is moved or held there."""
+    return bool(((rt.status or {}).get("safe_mode") or {}).get("on"))
 
 
 class Hub:
@@ -627,7 +633,8 @@ class Hub:
         rules = {rule: dict(sites.verdict(p["domains"], answers), auto=p["auto"]) for rule, p in chosen.items()}
         # a site that fails while other rules on the same server open theirs: the site's fault
         vpn = {x["name"] for x in cfg["config"].get("sections", []) if (x.get("options") or {}).get("connection_type") == "vpn"}
-        rules = sites.blame(rules, reliability.selections(cfg["config"], rt.proxies), vpn)
+        servers = reliability.selections(cfg["config"], rt.proxies)
+        rules = sites.blame(rules, servers, vpn)
         for rule, v in rules.items():
             for d, x in v["sites"].items():
                 alone = v["auto"] and not x["ok"] and x.get("site")
@@ -638,16 +645,21 @@ class Hub:
         self.publish({"type": "router", "router": rt.snapshot()})
         # none of a rule's sites opened through podkop, twice in a row, while another rule's
         # did (or it is the only rule checked): another of its servers. (A DNS answer that
-        # goes around podkop is not a server's fault.)
-        rules = rt.sites["rules"]
+        # goes around podkop is not a server's fault.) A segment's failure counts for the
+        # rule whose server it uses (after blame() no other rule on that server works).
         held = set(self.hold_list(rt.id))      # a held rule moves only this way: whatever auto_switch says
+        owners = {rule: podkop.tag_rule(servers.get(rule, "")) or rule for rule in rules}
+        failed = {}                            # rule -> the site to test its servers with: its own first
         for rule, v in rules.items():
-            failed = v["state"] == "bad" and all(x.get("server") for x in v["sites"].values())
-            rt.site_fails[rule] = rt.site_fails.get(rule, 0) + 1 if failed else 0
-            others = [x["state"] for r, x in rules.items() if r != rule and x["state"] != "none"]
+            if (v["state"] == "bad" and all(x.get("server") for x in v["sites"].values())
+                    and (owners[rule] == rule or owners[rule] not in failed)):
+                failed[owners[rule]] = next(iter(v["sites"]))
+        rt.site_fails = {rule: rt.site_fails.get(rule, 0) + 1 for rule in failed}
+        for rule, site in failed.items():
+            others = [x["state"] for r, x in rules.items() if owners[r] != rule and x["state"] != "none"]
             if (rt.site_fails[rule] >= sites.SWITCH_AFTER and (opts.get("auto_switch", True) or rule in held)
                     and (not others or "ok" in others)):
-                self._background(rt, self.switch_server(rt, rule, next(iter(v["sites"])), "its sites did not open"))
+                self._background(rt, self.switch_server(rt, rule, site, "its sites did not open"))
         self.restart_check(rt, opts)
 
     def restart_check(self, rt: RouterRuntime, opts: dict, now: float | None = None) -> None:
@@ -694,11 +706,17 @@ class Hub:
         self._background(rt, self.restart_for_sites(rt, due, round((now - min(rt.site_bad_since[r] for r in due)) / 60)))
 
     async def restart_for_sites(self, rt: RouterRuntime, rules: list, minutes: int) -> None:
-        self._event(rt, "podkop_restart_sites", {"rules": rules, "minutes": minutes})
         try:
             await rt.agent.call("service", "restart", timeout=90)
         except AgentError as e:
+            if e.code == "busy":        # an apply runs: podkop was not restarted, so this was not the rules' one try
+                log.info("router %s: podkop not restarted for %s: %s", rt.id, ", ".join(rules), e.message)
+                rt.restart_spent -= set(rules)
+                self.db.set_setting(f"auto_restart_at:{rt.id}", time.time() - sites.RESTART_PAUSE + sites.RESTART_RETRY)
+                return
             self._event(rt, "podkop_restart_failed", {"rules": rules, "message": e.message})
+            return
+        self._event(rt, "podkop_restart_sites", {"rules": rules, "minutes": minutes})
 
     async def sync_lists(self, rt: RouterRuntime) -> None:
         """podkop's IP lists (1.69): the router keeps a copy of its subnet sets
@@ -741,13 +759,13 @@ class Hub:
         if obs.get("kind") != "transport" or not podkop.SERVER_TAG.fullmatch(tag) \
                 or not any(x in msg for x in sites.SERVER_ERRORS):
             return
-        now, host = time.time(), obs.get("destination", "").rsplit(":", 1)[0]
+        now, dest = time.time(), obs.get("destination", "")
         # "listen packet connection": the server could not carry UDP (QUIC) at all
-        if not host and "listen packet" in msg:
-            host = sites.UDP
-        seen = [x for x in rt.server_errors.get(tag, []) if now - x[0] < sites.ERRORS_SECONDS] + [(now, host)]
+        if not dest and "listen packet" in msg:
+            dest = sites.UDP
+        seen = [x for x in rt.server_errors.get(tag, []) if now - x[0] < sites.ERRORS_SECONDS] + [(now, dest)]
         rt.server_errors[tag] = seen
-        hosts = {h for _, h in seen}
+        hosts = {d.rsplit(":", 1)[0] for _, d in seen}
         # a bad server fails every destination; UDP failing alone is the server too (TCP checks pass then)
         if len(seen) < sites.ERRORS or (len(hosts) < 2 and hosts != {sites.UDP}):
             return
@@ -755,16 +773,22 @@ class Hub:
         rt.recent_bad[tag] = now
         self._degraded(rt, tag, now)
         # several servers fail at once: the provider's line or the router, not the servers
-        failing = [t for t, v in rt.server_errors.items() if v and now - v[-1][0] < sites.ERRORS_SECONDS]
-        if len(failing) + 1 < sites.LINE_TAGS:
+        # (nor those whose burst came first)
+        failing = ({t for t, v in rt.server_errors.items() if v and now - v[-1][0] < sites.ERRORS_SECONDS}
+                   | {t for t, last in rt.recent_bad.items() if now - last < sites.ERRORS_SECONDS})
+        if len(failing) < sites.LINE_TAGS:
             self.bad_burst(rt, tag, now)
+        else:
+            self._undo_bursts(rt, failing, now)
         cfg = (rt.config or {}).get("config") or {}
-        rule = next((r for r, t in reliability.selections(cfg, rt.proxies).items() if t == tag), None)
-        if not rule or not (self.db.get_setting(f"site_checks:{rt.id}", sites.DEFAULTS).get("auto_switch", True)
-                            or rule in self.hold_list(rt.id)):
+        # the rule the server belongs to: segments that send through it have the same selection
+        rule = podkop.tag_rule(tag)
+        if (reliability.selections(cfg, rt.proxies).get(rule) != tag
+                or not (self.db.get_setting(f"site_checks:{rt.id}", sites.DEFAULTS).get("auto_switch", True)
+                        or rule in self.hold_list(rt.id))):
             return
-        # the rule's own site, else the site that failed last (a name, not an address)
-        names = [h for _, h in reversed(seen) if sites.NAME.fullmatch(h.lower())]
+        # the rule's own site, else the website that failed last (a name, not an address; not a mail or push port)
+        names = [h for h, _, port in (d.rpartition(":") for _, d in reversed(seen)) if port == "443" and sites.NAME.fullmatch(h.lower())]
         own = list((((rt.sites or {}).get("rules") or {}).get(rule) or {}).get("sites") or {})
         site = (own or names or [sites.HOLD_SITE])[0]
         self._background(rt, self.switch_server(rt, rule, site, f"{tag} failed {len(seen)} times in {sites.ERRORS_SECONDS // 60} min"))
@@ -804,6 +828,20 @@ class Hub:
             self._event(rt, "server_bad", {"server": b["name"], "rule": rule, "tag": tag, "until": b["until"]})
         bad[key] = b
         self.db.set_setting(f"bad_servers:{rt.id}", bad)
+
+    def _undo_bursts(self, rt: RouterRuntime, tags: set, now: float) -> None:
+        """The line failed, not these servers: their bursts of the last
+        ERRORS_SECONDS are taken back, and a bad mark that came of them."""
+        links = podkop.tag_links((rt.config or {}).get("config") or {})
+        bad = self.db.get_setting(f"bad_servers:{rt.id}", {}) or {}
+        hit = [b for t in tags if t in links and (b := bad.get(podkop.server_key(links[t][1])))
+               and any(now - x < sites.ERRORS_SECONDS for x in b["bursts"])]
+        for b in hit:
+            b["bursts"] = [x for x in b["bursts"] if now - x >= sites.ERRORS_SECONDS]
+            if now - b.get("since", 0) < sites.ERRORS_SECONDS:
+                del b["since"], b["until"]
+        if hit:
+            self.db.set_setting(f"bad_servers:{rt.id}", bad)
 
     def bad_servers(self, rid: int, now: float | None = None) -> dict:
         """server_key -> its record, for the servers kept out now."""
@@ -853,7 +891,7 @@ class Hub:
         URLTest uses (unless that one is bad)."""
         held = self.hold_list(rt.id)
         st = rt.status or {}
-        if not held or "server-hold" not in ((st.get("agent") or {}).get("capabilities") or []):
+        if not held or _safe_mode(rt) or "server-hold" not in ((st.get("agent") or {}).get("capabilities") or []):
             return
         cfg = (rt.config or {}).get("config") or {}
         urltest = {s["name"] for s in cfg.get("sections", []) if (s.get("options") or {}).get("proxy_config_type") == "urltest"}
@@ -878,12 +916,16 @@ class Hub:
         rule to the fastest that opens it, for SWITCH_LEASE (agent server-switch).
         At most one try per rule in SWITCH_PAUSE; URLTest rules only."""
         now = time.time()
-        if now < rt.switch_after.get(rule, 0):
+        if now < rt.switch_after.get(rule, 0) or _safe_mode(rt):
             return None
         sec = next((x for x in ((rt.config or {}).get("config") or {}).get("sections", []) if x.get("name") == rule), None)
-        if not sec or (sec.get("options") or {}).get("proxy_config_type") != "urltest":
+        opts = (sec or {}).get("options") or {}
+        if opts.get("proxy_config_type") != "urltest":
+            if opts.get("connection_type") == "proxy":
+                self._not_moved(rt, rule, why, "it does not choose its server by URLTest")
             return None
         if "server-switch" not in (((rt.status or {}).get("agent") or {}).get("capabilities") or []):
+            self._not_moved(rt, rule, why, "the router's podkop-agent is too old: update it")
             return None
         rt.switch_after[rule] = now + sites.SWITCH_PAUSE
         payload = {"url": f"https://{site}/", "lease": sites.SWITCH_LEASE}
@@ -902,6 +944,14 @@ class Hub:
             rt.site_fails[rule] = 0
             rt.wake.set()           # its new server on the pages at once
         return r
+
+    def _not_moved(self, rt: RouterRuntime, rule: str, why: str, reason: str) -> None:
+        """A failing rule the manager cannot move (the agent is not asked, so its
+        log says nothing): one event per rule in DEGRADED_QUIET."""
+        now = time.time()
+        if now - rt.not_moved_at.get(rule, 0) >= sites.DEGRADED_QUIET:
+            rt.not_moved_at[rule] = now
+            self._event(rt, "server_not_moved", {"section": rule, "why": why, "reason": reason})
 
     async def check_connections(self, rid: int) -> dict:
         rt = self.get(rid)
@@ -1433,6 +1483,7 @@ class Hub:
         if trigger == "heal":
             rt.heal_sections -= sections or set(rt.heal_sections)
             if rt.heal_sections:            # rules that went down while it ran: their countries were not tested
+                self.probes.pop(rt.id, None)        # (this runs in the ending probe's own task: it would be "already running")
                 try:
                     await self.start_probe(rt.id, "heal")
                 except AgentError as e:
