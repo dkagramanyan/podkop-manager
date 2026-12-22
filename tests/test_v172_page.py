@@ -3,6 +3,7 @@ lines, repeated errors in one row, live lines that do not move what is being rea
 
 The server's answers are made here (problems, lines); the live messages come through the real stream."""
 import asyncio
+import datetime as dt
 import re
 import time
 from urllib.parse import parse_qs, urlparse
@@ -166,6 +167,27 @@ def test_the_problems_come_first_and_lead_to_their_lines_and_page(logs):
     expect(page.locator(".chip")).to_have_count(0)
     expect(page.locator("#main .seg button[aria-pressed=true]").last).to_have_text("Errors")
     assert "q" not in x.asked[-1] and x.asked[-1]["level"] == "error"
+    # the lines of its own time: from its first one on while it goes on, else to its last one
+    vpn, past = x.problems[0], x.problems[1]
+    first.locator("text=Show lines").click()
+    page.wait_for_function("!document.querySelector('.logbox.stale')")
+    assert float(x.asked[-1]["since"]) == vpn["first"] and float(x.asked[-1]["until"]) > now + 3600
+    card.locator("text=Show lines").nth(1).click()
+    expect(page.locator(".chip")).to_contain_text("Lines about: Server Oslo does not answer, ")
+    page.wait_for_function("!document.querySelector('.logbox.stale')")
+    assert (float(x.asked[-1]["since"]), float(x.asked[-1]["until"])) == (past["first"], past["last"])
+    expect(page.locator(".live").last).to_be_hidden()
+    x.problems[2] |= {"kind": "vpn", "title": "The VPN is switched off"}       # still, but nobody opens its sites
+    # another time for the page ends it
+    page.click("text=7 days")
+    expect(page.locator(".chip")).to_have_count(0)
+    page.wait_for_function("!document.querySelector('.logbox.stale')")
+    assert "q" not in x.asked[-1] and x.asked[-1]["level"] == "error"
+    expect(card.locator(".problem").nth(2)).to_contain_text("The VPN is switched off no new errors")
+    # nothing is "now" in a time that is over
+    page.click("text=Custom")
+    page.fill("#log-to", "2026-01-02T05:00")
+    expect(card.locator(".tag, .dot.bad")).to_have_count(0)
 
 
 def test_no_problems_is_one_calm_line(logs):
@@ -213,6 +235,10 @@ def test_one_time_for_problems_and_lines(logs):
     assert {k: x.asked[-1][k] for k in ("since", "until")} == x.asked_problems[-1]
     assert float(x.asked[-1]["until"]) - float(x.asked[-1]["since"]) == 116 * 60
     expect(page.locator("text=The end is before the start")).to_be_hidden()
+    page.fill("#log-from", "")                             # no start: the first stored line, for the problems too
+    page.wait_for_function("!document.querySelector('.logbox.stale, .problems.stale')")
+    assert "since" not in x.asked[-1] and x.asked_problems[-1]["since"] == "0"
+    page.fill("#log-from", "2026-01-02T03:04")
     page.fill("#log-to", "2026-01-01T05:00")
     expect(page.locator("text=The end is before the start")).to_be_visible()
 
@@ -270,6 +296,12 @@ def test_repeated_errors_are_one_row_also_with_others_in_between(logs):
     expect(third.locator(".when")).to_have_text(f"{clock(t + 310)} – {clock(t + 400)}")
     expect(page.locator(".logline").last.locator(".pill")).to_have_text("×2")
     assert [m.strip() for m in page.locator(".mark .sr").all_inner_texts()] == ["Error"] * 4 + ["Warning"] * 3
+
+
+def test_sing_boxs_connection_id_is_only_in_the_whole_line(logs):
+    now = time.time()
+    page = logs([line(now - 90 + i, msg=f"[{i} {took}] connection: closed {'abcd'[i]}") for i, took in enumerate(("120ms", "2.5s", "5m10s", "1h2m"))]).open()
+    assert texts(page) == [f"connection: closed {c}" for c in "abcd"]
 
 
 def test_a_row_opens_to_the_whole_line_with_mouse_and_keys(logs):
@@ -501,3 +533,50 @@ def test_a_phone_needs_no_sideways_scrolling(logs):
     expect(page.locator("#log-menu")).to_be_visible()
     box = page.locator("#log-menu").bounding_box()
     assert wide() <= 390 and box["x"] >= 0 and box["x"] + box["width"] <= 390
+
+
+# --- with the server's own answers -----------------------------------------------------------------
+
+def test_the_page_and_the_server_together(web):
+    """Nothing made up here but the router's lines: the VPN is off, and most of its errors come from the router's buffer."""
+    browser, state, base, hub = web
+    now = time.time()
+    msk = dt.timezone(dt.timedelta(hours=3))
+    raw = lambda i: (f"{dt.datetime.fromtimestamp(now - 100 + i, msk):%a %b %d %H:%M:%S %Y} daemon.err sing-box[1]: ERROR[9] [{i} 14ms] connection: "  # noqa: E731
+                     f"open connection to s{i % 2}.example.com:443 using outbound/direct[vpn_1-out]: lookup s.example.com: "
+                     "dial udp 192.0.2.60:53: route ip+net : no such network interface")
+    hub.db.add_event(1, "vpn", {"enabled": False}, t=now - 600)
+    hub.db.add_logs(1, [(now - 5000, raw(-4900).replace("no such network interface", "i/o timeout"), "sing-box", "error")])
+    rt = hub.get(1)
+
+    def live():
+        hub._on_message(rt, {"type": "log", "line": raw(90)})
+
+    def fill():
+        rt.status = {"router": {"utc_offset": "+0300"}}
+        count = hub.store_missed(rt, [raw(i) for i in range(91)])
+        rt.status = None
+        hub.publish({"type": "logs_filled", "router_id": 1, "count": count})
+
+    context = browser.new_context(storage_state=state, locale="en-US")
+    try:
+        page = context.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{base}/#/r/1/logs")
+        page.wait_for_selector(".logline")
+        expect(page.locator(".live.on").last).to_be_visible()
+        hub.loop.call_soon_threadsafe(live)
+        expect(page.locator(".loglines")).to_contain_text(f"s0.example.com:443 via vpn_1: {WHY}")
+        hub.loop.call_soon_threadsafe(fill)
+        first = page.locator(".problem").first
+        expect(first).to_contain_text("The VPN is switched off now")
+        expect(first).to_contain_text("91 times, ")
+        expect(first).to_contain_text("Sites: s0.example.com, s1.example.com")
+        expect(first.locator("a")).to_have_attribute("href", "#/r/1/vpn")
+        first.locator("text=Show lines").click()
+        expect(page.locator(".logline")).to_have_count(2)          # the earlier error of this rule is another problem
+        assert sum(int(x[1:]) for x in page.locator(".logline .pill").all_inner_texts()) == 91
+        assert errors == []
+    finally:
+        context.close()

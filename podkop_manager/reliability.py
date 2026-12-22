@@ -281,8 +281,13 @@ def log_problems(rows: list[dict], config: dict, events: list[dict], now: float)
             x["udp"] += "listen packet" in line
         elif p["level"] == "error":
             msg = podkop.raw_line(p["msg"])
-            x = count(("other", p["source"], _VARYING.sub("\0", msg)), t, site(r))
-            x["sample"], x["reason"] = msg, r
+            # (an open connection breaks off for many reasons, one problem for the reader)
+            cut = r is not None and " closed: " in msg
+            x = count(("other", p["source"], " closed: " if cut else _VARYING.sub("\0", msg)), t, site(r))
+            x["sample"], x["reason"], x["cut"] = msg, r, cut
+            if cut:
+                x["why"] = x.get("why", {})
+                x["why"][r["why"]] = x["why"].get(r["why"], 0) + 1
 
     out = []
     for (kind, *key), x in found.items():
@@ -319,11 +324,13 @@ def log_problems(rows: list[dict], config: dict, events: list[dict], now: float)
         else:
             source, text = key
             r = x["reason"] or {}
-            q = max(text.split("\0"), key=len)[:80].strip()
-            via = r.get("via")
+            q = text.split("\0")         # (one of them, chosen below)
+            via = None if x["cut"] else r.get("via")
             rule = links.get(via, ("",))[0] or podkop.tag_rule(via or "") or (via if via in rules else None)
-            if r and " closed: " in x["sample"]:
-                title = f"Open connections were cut: {r['why']}"
+            if x["cut"]:
+                why = max(x["why"], key=x["why"].get)
+                title = "Open connections were cut" + (f": {why}" if len(x["why"]) == 1 else "")
+                detail = f"The most common reason: {why}." if len(x["why"]) > 1 else ""
             elif via:
                 title = f"{'Direct connections' if via == 'direct' else f'Connections through {names.get(via, via)}'} failed: {r['why']}"
             else:
@@ -337,7 +344,12 @@ def log_problems(rows: list[dict], config: dict, events: list[dict], now: float)
                     "worst_hour": {"t": worst[0], "count": worst[1]}, "udp": x["udp"], "q": q, "page": page})
     out.sort(key=lambda p: (not p["active"], -p["count"]))
     others = [p for p in out if p["kind"] == "other"][10:]
-    return [p for p in out if p not in others]
+    out = [p for p in out if p not in others]
+    for p in out:
+        if p["kind"] == "other":        # the part of its text that the fewest other lines have
+            parts = {x[:80].strip() for x in p["q"]} - {""}
+            p["q"] = min(sorted(parts), key=lambda x: (sum(x in row["line"] for row in rows), -len(x)), default="")
+    return out
 
 
 def _resolver_rule(server: str) -> str | None:

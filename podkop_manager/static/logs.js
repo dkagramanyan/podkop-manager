@@ -44,15 +44,16 @@ function key(r) {
   const m = plainText(r);
   return `${r.source}|${r.level}|${r.level === "warn" ? m : m.replace(keep, (x, kept) => kept || "#")}`;
 }
-const plainText = (r) => String(r.msg || "").replace(/^\[\d+ [\d.]+m?s\] /, "");       // (without sing-box's connection id)
+const plainText = (r) => String(r.msg || "").replace(/^\[\d+ [\d.hms]+\] /, "");       // (without sing-box's connection id)
 
 // the whole page (the report's moment is the only thing asked in a dialog)
 export async function viewLogs(main, id) {
-  // pick: the problem whose lines are shown {q, title, level: the level to go back to}
+  // pick: the problem whose lines are shown {q, title, from, to: its time (no end: it goes on), level: the level to go back to}
   // buffer: the router's own log, read once {t, rows}, instead of the stored lines
   const f = { range: "24", from: "", to: "", q: "", pick: null, source: "", level: "all", noise: false, follow: true, buffer: null };
   const since = () => (f.range === "custom" ? secs(f.from) : Date.now() / 1000 - f.range * 3600);
   const until = () => (f.range === "custom" ? secs(f.to) : null);
+  const linesUntil = () => (f.pick && f.pick.to) || until();
   const levels = () => [...LEVELS[f.level], ...(f.noise ? ["noise"] : [])];
 
   // --- problems ---
@@ -69,9 +70,11 @@ export async function viewLogs(main, id) {
     const [section, label] = FIX[p.page] || [];
     const worst = p.worst_hour && p.last - p.first > 7200 ? `, busiest hour ${midText(p.worst_hour.t)} (${p.worst_hour.count})` : "";
     return h("li", { class: "problem", hidden: i > 4 && !all },
-      h("span", { class: `dot ${p.active ? "bad" : "gray"}` }),
+      h("span", { class: `dot ${now ? "bad" : "gray"}` }),
       h("div", { class: "col grow" },
-        h("div", {}, h("strong", {}, p.title), " ", now ? h("span", { class: "tag bad" }, "now") : p.active ? null : h("span", { class: "tag past" }, "past")),
+        h("div", {}, h("strong", {}, p.title), " ", now ? h("span", { class: "tag bad" }, "now") : until() ? null      // (a time that is over: all of it is past)
+          // (still switched off, only nobody opens its sites)
+          : h("span", { class: "tag past" }, p.title.startsWith("The VPN is ") ? "no new errors" : "past")),
         p.detail ? h("span", { class: "small" }, p.detail) : null,
         h("span", { class: "small muted" }, `${p.count === 1 ? "Once" : `${p.count} times`}${p.udp ? ` (${p.udp} of them UDP)` : ""}, ${between(p.first, p.last)}${worst}`,
           names.length ? `. ${names.length === 1 ? "Site" : "Sites"}: ${shown.join(", ")}` : null,
@@ -105,7 +108,7 @@ export async function viewLogs(main, id) {
     clearTimeout(soon); clearTimeout(again); clearTimeout(hovered); soon = null;
     if (!quiet) problems.classList.add("stale");
     const qs = new URLSearchParams();
-    if (since()) qs.set("since", String(since()));
+    qs.set("since", String(since() || 0));       // (without a start the server takes a day)
     if (until()) qs.set("until", String(until()));
     let data;
     try { data = await api("GET", `/api/routers/${id}/logs/problems?${qs}`); } catch (e) {
@@ -133,7 +136,7 @@ export async function viewLogs(main, id) {
     h("div", { class: "row" }, h("button", { type: "button", class: "btn sm", onclick: retry }, "Try again")));
 
   const pickProblem = (p) => {
-    f.pick = { q: p.q, title: p.title, level: f.pick ? f.pick.level : f.level };
+    f.pick = { q: p.q, title: p.title, from: p.first, to: p.active ? null : p.last, level: f.pick ? f.pick.level : f.level };
     Object.assign(f, { q: "", source: "", level: "warn", buffer: null });
     drawTools(); load();
     linesCard.scrollIntoView({ block: "start" });
@@ -218,7 +221,7 @@ export async function viewLogs(main, id) {
     footNote.textContent = cut ? `The first ${LIMIT} lines of this time. Choose an end, or search, to see later ones.`
       : box.dataset.full ? `The newest ${LIMIT} lines of this time. Search, or choose a shorter time, to see earlier ones.`
         : "Newest at the bottom. Click a line to see all of it.";
-    const on = !f.buffer && !until() && !cut;
+    const on = !f.buffer && !linesUntil() && !cut;
     newer.hidden = !!f.buffer || !(missed || unseen);
     newer.textContent = missed ? "Show new lines" : `${plural(unseen, "new line")} below`;
     live.hidden = !on || !newer.hidden;
@@ -245,16 +248,17 @@ export async function viewLogs(main, id) {
     // (lines read later from the router's own log have an earlier time)
     for (const r of list.sort((a, b) => a.t - b.t)) add(r, all);
     put(lines, list.length ? all : h("p", { class: "empty" }, text() || f.source || f.level !== "all" ? "No line matches these filters."
-      : f.buffer ? "The router's log is empty." : `No lines in this time.${until() ? "" : " New lines arrive while the router is connected."}`));
+      : f.buffer ? "The router's log is empty." : `No lines in this time.${linesUntil() ? "" : " New lines arrive while the router is connected."}`));
     if (last) tabStop(last.el.firstChild);
     toEnd();
   };
   const query = () => {
     const qs = new URLSearchParams({ q: text(), source: f.source, level: levels().join(",") });
-    if (since()) qs.set("since", String(since()));
+    const start = f.pick ? f.pick.from : since();
+    if (start) qs.set("since", String(start));
     // (without an end the server gives the first lines from the start on, not the newest: an end after
     // now, a day later in case this browser's clock is behind)
-    const end = f.range === "custom" ? until() : Date.now() / 1000 + 86400;
+    const end = linesUntil() || (f.range === "custom" ? null : Date.now() / 1000 + 86400);
     if (end) qs.set("until", String(end));
     return qs;
   };
@@ -272,7 +276,7 @@ export async function viewLogs(main, id) {
     broken = !!error;
     if (error) { put(lines, failed("The lines could not be loaded", error, () => load())); return; }
     const full = !f.buffer && list.length === LIMIT;
-    cut = full && f.range === "custom" && !!f.from && !f.to;
+    cut = full && qs.has("since") && !qs.has("until");
     box.dataset.full = full ? "1" : "";
     fill(list);
     // (some came live and with the answer)
@@ -287,7 +291,7 @@ export async function viewLogs(main, id) {
   const drawWaiting = () => {
     flushing = null;
     if (loading) return;
-    const came = f.buffer || until() || cut || broken ? [] : waiting.filter(matches);
+    const came = f.buffer || linesUntil() || cut || broken ? [] : waiting.filter(matches);
     waiting = [];
     if (!came.length) return;
     const held = reading();
@@ -357,7 +361,8 @@ export async function viewLogs(main, id) {
     for (const name of ["from", "to"]) custom.querySelector(`#log-${name}`).value = f[name];
     custom.lastChild.hidden = !(f.from && f.to && f.to <= f.from);
   };
-  const setTime = () => { f.buffer = null; drawTime(); drawTools(); load(); loadProblems(); };
+  const unpick = () => { if (f.pick) f.level = f.pick.level; f.pick = null; };
+  const setTime = () => { f.buffer = null; unpick(); drawTime(); drawTools(); load(); loadProblems(); };
 
   let typing;
   const search = h("input", { placeholder: "Search the lines", oninput: () => {
@@ -374,7 +379,7 @@ export async function viewLogs(main, id) {
     source.value = f.source;
     segIn(levelSlot, [["all", "All"], ["warn", "Warnings"], ["error", "Errors"]], f.level, (v) => { f.level = v; drawTools(); load(); }, { label: "Level", small: true });
     put(chips,
-      f.pick ? chip(`Lines about: ${f.pick.title}`, "Show all lines again", () => { f.level = f.pick.level; f.pick = null; }) : null,
+      f.pick ? chip(`Lines about: ${f.pick.title}${f.pick.to ? `, ${between(f.pick.from, f.pick.to)}` : ""}`, "Show all lines again", unpick) : null,
       f.buffer ? chip(`The router's own log, read at ${hhmm(new Date(f.buffer.t * 1000))}`, "Back to the stored lines", () => { f.buffer = null; }) : null);
     chips.hidden = !chips.firstChild;
   };
@@ -387,7 +392,7 @@ export async function viewLogs(main, id) {
     try {
       const list = await api("GET", `/api/routers/${id}/logs/recent?lines=500`);
       if (mine !== asked || left) return;
-      // (these lines have the router's clock only)
+      // (the router's time zone is not known: its clock as it is)
       for (const r of list) r.t = r.t || Date.parse(r.line.slice(0, 24)) / 1000 || null;
       f.buffer = { t: Date.now() / 1000, rows: list };
       drawTools();

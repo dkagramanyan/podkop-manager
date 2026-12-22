@@ -497,7 +497,8 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
     async def recent_logs(rid: int, lines: int = 300):
         """The router's own log buffer, read now."""
         rt = router_or_404(rid)
-        return [dict(p := podkop.parse_log(line), line=line, short=podkop.short_log(p))
+        zone = ((rt.status or {}).get("router") or {}).get("utc_offset") or ""
+        return [dict(p := podkop.parse_log(line), line=line, t=podkop.log_time(line, zone), short=podkop.short_log(p))
                 for line in await rt.agent.call("logs", str(min(lines, 2000)))]
 
     def needs(rt, capability: str, version: str) -> None:

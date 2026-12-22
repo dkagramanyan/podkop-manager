@@ -273,7 +273,7 @@ that already runs there are taken into **Keys and usage** and the rules.
 - **Logs** starts with the **Problems** of the chosen time (last hour,
   24 hours, 7 days or your own from and to): what does not work in plain
   words, since when, how many times and for which sites. **Show lines** shows
-  only the lines of that problem, the button next to it opens the page where
+  the lines of that problem from its own time, the button next to it opens the page where
   it can be fixed. The lines below have the same time. The same error again
   within 5 minutes is one row with a count; a click on a row shows the whole
   line as the router wrote it. New lines wait below while you read. **More**

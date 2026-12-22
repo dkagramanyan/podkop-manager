@@ -176,6 +176,23 @@ def test_other_errors_are_grouped_by_their_text():
     assert len(_problems(many + [VPN_OPEN.format("a.example.com")])) == 11                    # 10 at most, and the VPN
 
 
+def test_connections_that_were_cut_are_one_problem():
+    cut = SB + "ERROR[0000] [{} 5m2s] connection: connection {} closed: {}"
+    lost, other = "http2: client connection lost", "http2: server sent GOAWAY and closed the connection; LastStreamID={}, ErrCode=NO_ERROR"
+    (p,) = _problems([cut.format(1, "download", lost), cut.format(2, "upload", lost), cut.format(3, "download", other.format(7))])
+    assert (p["title"], p["detail"], p["count"], p["q"]) == (
+        "Open connections were cut", "The most common reason: the connection was lost.", 3, "closed:")
+    (p,) = _problems([cut.format(1, "download", lost)])
+    assert (p["title"], p["detail"]) == ("Open connections were cut: the connection was lost", "")
+
+
+def test_the_text_that_finds_a_problems_lines_finds_few_others():
+    lines = [SERVER.format("a.example.com", "main-1-out", "a.example.com")] * 5
+    lines += [DIRECT + "lookup a.example.com: NXDOMAIN", DIRECT + "dial tcp 192.0.2.1:443: connect: connection refused"]
+    found = {p["title"]: p["q"] for p in _problems(lines) if p["kind"] == "other"}
+    assert len(found) == 2 and all(sum(q in x for x in lines) == 1 for q in found.values()), found
+
+
 def test_ten_names_at_most_and_nothing_from_nothing():
     (p,) = _problems([VPN_OPEN.format(f"s{i % 12}.example.com") for i in range(20)])
     assert len(p["names"]) == 10 and list(p["names"].values())[:8] == [2] * 8 and p["count"] == 20
@@ -216,6 +233,21 @@ def test_the_problems_api(tmp_path):
         d = c.get(f"/api/routers/1/logs/problems?since={now - 3 * 86400}&until={now - 86400}").json()
         assert [(p["title"], p["names"], p["active"]) for p in d["problems"]] == [("The VPN is not connected", {"old.example.com": 1}, False)]
         assert c.get("/api/routers/1/logs/summary").status_code == 404 == c.get("/api/routers/7/logs/problems").status_code
+
+
+def test_the_routers_own_log_has_the_time_too(tmp_path, monkeypatch):
+    from test_web import FakeRouter
+
+    class Agent:
+        async def call(self, *args, **kwargs):
+            return [VPN_OPEN.format("a.example.com")]
+    with _client(tmp_path) as c:
+        monkeypatch.setattr(FakeRouter, "agent", Agent())
+        assert c.get("/api/routers/1/logs/recent").json()[0]["t"] is None                # its time zone is not known
+        monkeypatch.setattr(FakeRouter, "status", {"router": {"utc_offset": "+0300"}})
+        (r,) = c.get("/api/routers/1/logs/recent").json()
+        assert r["t"] == dt.datetime(2026, 12, 22, 12, 23, 14, tzinfo=dt.timezone.utc).timestamp()
+        assert r["short"]["why"] == "the VPN is not connected"
 
 
 # --- messages for reading -------------------------------------------------------------------------------
