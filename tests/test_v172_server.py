@@ -101,7 +101,7 @@ def test_a_vpn_that_is_off_is_one_problem():
     lines = [VPN_OPEN.format("a.example.com")] * 3 + [VPN_DNS.format("a.example.com"), VPN_OPEN.format("b.example.com")]
     (p,) = _problems(lines, [(T - 900, "vpn", {"enabled": False})])
     assert p == {"kind": "vpn", "title": "The VPN is switched off", "detail": "Sites of rule vpn_1 do not open.", "rule": "vpn_1",
-                 "tag": None, "server": None, "count": 5, "first": T, "last": T + 4, "active": True,
+                 "tag": None, "server": None, "count": 5, "first": T, "last": T + 4, "active": True, "still": True,
                  "names": {"a.example.com": 4, "b.example.com": 1}, "worst_hour": {"t": T, "count": 5}, "udp": 0, "key": "vpn|vpn_1", "page": "vpn"}
 
 

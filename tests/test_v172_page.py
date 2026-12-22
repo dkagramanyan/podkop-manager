@@ -186,13 +186,13 @@ def test_the_problems_come_first_and_lead_to_their_lines_and_page(logs):
     page.wait_for_function("!document.querySelector('.logbox.stale')")
     assert (float(x.asked[-1]["since"]), float(x.asked[-1]["until"])) == (since, x.problems[1]["last"])
     expect(page.locator(".live").last).to_be_hidden()
-    x.problems[2] |= {"title": "The VPN is switched off"}       # still, but nobody opens its sites
+    x.problems[2] |= {"title": "The VPN is not connected", "still": None}       # another VPN: nothing says that it is back
     # another time for the page ends it
     page.click("text=7 days")
     expect(page.locator(".chip")).to_have_count(0)
     page.wait_for_function("!document.querySelector('.logbox.stale')")
     assert "problem" not in x.asked[-1] and x.asked[-1]["level"] == "error"
-    expect(lines.nth(1)).to_contain_text("The VPN is switched off no new errors")
+    expect(lines.nth(1)).to_contain_text("The VPN is not connected no new errors")
     # nothing is "now" in a time that is over
     page.click("text=Custom")
     page.fill("#log-to", "2026-01-02T05:00")

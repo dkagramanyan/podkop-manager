@@ -64,26 +64,27 @@ export async function viewLogs(main, id) {
   const wide = new Set(), opened = new Set();      // the problems whose sites are all shown; the past ones that are open
 
   const isNow = (p) => p.active && !until();
-  const top = () => Math.max(5, found.problems.filter(isNow).length);        // shown without "Show all": also every one that goes on
+  const isFull = (p) => isNow(p) || (!!p.still && !until());       // (a VPN that is still off, also when nobody opens its sites)
+  const top = () => Math.max(5, found.problems.filter(isFull).length);       // shown without "Show all": also every one that goes on
 
   const problemEl = (p, i) => {
     const k = p.key, names = Object.keys(p.names), shown = wide.has(k) ? names : names.slice(0, 3);
     const rest = names.length - shown.length;
-    const now = isNow(p), open = now || opened.has(k);
+    const now = isNow(p), full = isFull(p), open = full || opened.has(k);
     const [section, label] = FIX[p.page] || [];
     const worst = p.worst_hour && p.last - p.first > 7200 ? `, busiest hour ${midText(p.worst_hour.t)} (${p.worst_hour.count})` : "";
     const times = p.count === 1 ? "Once" : `${p.count} times`, when = between(p.first, p.last);
     const title = [h("strong", {}, p.title), " ", now ? h("span", { class: "tag bad" }, "now") : until() ? null      // (a time that is over: all of it is past)
-      // (still switched off, only nobody opens its sites)
-      : h("span", { class: "tag past" }, p.title.startsWith("The VPN is ") ? "no new errors" : "past")];
-    const dot = h("span", { class: `dot ${now ? "bad" : "gray"}` });
+      // (null: of another VPN it is not known)
+      : h("span", { class: "tag past" }, p.still || p.still === null ? "no new errors" : "past")];
+    const dot = h("span", { class: `dot ${full ? "bad" : "gray"}` });
     return h("li", { hidden: i >= top() && !all },
       // one that is over is one line, a button that opens the rest
-      now ? null : h("button", { type: "button", class: "problem-line", "aria-expanded": String(open), "data-at": `open ${k}`,
+      full ? null : h("button", { type: "button", class: "problem-line", "aria-expanded": String(open), "data-at": `open ${k}`,
         onclick: () => { if (!opened.delete(k)) opened.add(k); drawProblems(); } },
       dot, h("span", {}, title), open ? null : h("span", { class: "small muted when" }, `${times}, ${when}`), icon("down", 14)),
-      open ? h("div", { class: "problem" }, now ? dot : null, h("div", { class: "col grow" },
-        now ? h("div", {}, title) : null,
+      open ? h("div", { class: "problem" }, full ? dot : null, h("div", { class: "col grow" },
+        full ? h("div", {}, title) : null,
         p.detail ? h("span", { class: "small" }, p.detail) : null,
         h("span", { class: "small muted" }, `${times}${p.udp ? ` (${p.udp} of them UDP)` : ""}, ${when}${worst}`,
           names.length ? `. ${names.length === 1 ? "Site" : "Sites"}: ${shown.join(", ")}` : null,
@@ -97,7 +98,7 @@ export async function viewLogs(main, id) {
 
   function drawProblems() {
     const at = problems.contains(document.activeElement) ? document.activeElement.dataset.at : null;
-    const list = found.problems, now = list.filter(isNow).length;
+    const list = found.problems.sort((a, b) => isFull(b) - isFull(a)), now = list.filter(isNow).length;
     const moves = Object.entries(found.switches || {});
     problemCount.textContent = !list.length ? "" : `${list.length} in this time${now ? `, ${now} now` : ""}`;
     put(problems,
@@ -108,13 +109,14 @@ export async function viewLogs(main, id) {
         moves.map(([rule, n]) => `${rule} ${n === 1 ? "once" : `${n} times`}`).join(", ")) : null);
     if (at) {
       const find = (v) => [...problems.querySelectorAll("[data-at]")].find((x) => x.dataset.at === v);
-      const el = find(at) || find(at.replace(/^\w+/, "open"));       // (it is over now, and folded)
+      // (it is over now, and folded; or in full, and the button is gone)
+      const el = find(at) || find(at.replace(/^\w+/, "open")) || find(at.replace(/^\w+/, "lines"));
       if (el) el.focus({ preventScroll: true });
     }
   }
 
-  // quiet: a reload that nobody asked for. It waits while a button of the card is under the pointer
-  // (one replaced there loses the click), and when it fails the problems shown stay
+  // quiet: a reload that nobody asked for. When it fails the problems shown stay. A button that is pressed is
+  // not replaced (the click would be lost), one under the pointer not for some seconds (a phone's stays "hovered")
   const loadProblems = async (quiet) => {
     const mine = ++askedProblems;
     loadedAt = Date.now();
@@ -125,7 +127,8 @@ export async function viewLogs(main, id) {
     if (until()) qs.set("until", String(until()));
     let data;
     try { data = await api("GET", `/api/routers/${id}/logs/problems?${qs}`); } catch (e) {
-      if (mine !== askedProblems || left || (quiet && found && !problems.classList.contains("stale"))) return;
+      if (mine !== askedProblems || left) return;
+      if (quiet && found && !problems.classList.contains("stale")) { again = setTimeout(() => loadProblems(true), 60000); return; }
       problems.classList.remove("stale");
       problemCount.textContent = "";
       put(problems, failed("The problems could not be loaded", e, () => loadProblems()));
@@ -133,14 +136,15 @@ export async function viewLogs(main, id) {
     }
     if (mine !== askedProblems || left) return;       // a slower, older answer must not replace a newer one
     const draw = () => {
-      if (quiet && problems.querySelector("button:not(.problem-line):hover, a:hover")) { hovered = setTimeout(draw, 1500); return; }
+      if (problems.querySelector("button:active, a:active") || (quiet && Date.now() - loadedAt < 10000
+        && problems.querySelector("button:not(.problem-line):hover, a:hover"))) { hovered = setTimeout(draw, 1500); return; }
       found = data;
       problems.classList.remove("stale");
       drawProblems();
     };
     draw();
-    // "now" ends by itself when no new line comes
-    if (!until() && data.problems.some((p) => p.active)) again = setTimeout(() => loadProblems(true), 60000);
+    // "now" ends by itself when no new line comes, and a VPN comes back
+    if (!until() && data.problems.some((p) => p.active || p.still)) again = setTimeout(() => loadProblems(true), 60000);
   };
   // new warnings and errors came: at most one reload in 30 seconds
   const problemsSoon = () => { if (!soon) soon = setTimeout(() => loadProblems(true), Math.max(0, loadedAt + 30000 - Date.now())); };

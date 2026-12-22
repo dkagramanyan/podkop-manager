@@ -273,7 +273,8 @@ that already runs there are taken into **Keys and usage** and the rules.
 - **Logs** starts with the **Problems** of the chosen time (last hour, 24
   hours, 7 days or your own from and to): what does not work in plain words,
   since when, how many times and for which sites. A problem that goes on now
-  is shown in full, one that is over is one line: a click opens it. One kind
+  is shown in full, also a VPN that is still off when nothing has asked for
+  it lately ("no new errors"); one that is over is one line: a click opens it. One kind
   of failure of a rule or a server is one problem with its sites in it. **Show
   lines** shows the lines of that problem and no others, the button next to it
   opens the page where it can be fixed. (Failed DNS lookups can have fewer
