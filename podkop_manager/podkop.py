@@ -911,10 +911,16 @@ OUTBOUND = re.compile(r"\boutbound/([^\s\[]+)\[([^\]]+)\]")
 DNS_FAILED = re.compile(r"dns: server (\S+): (?:(\d+) more )?exchanges? failed (?:in (\w+), the last )?for (\S+?)\.? IN \w+(?:: (.*))?")
 _DEST = re.compile(r"\bconnection to (\S+)")
 _REASONS = [(re.compile(rx, re.I), text) for rx, text in (
+    (r"^server's lookup ", "DNS gave no address for the server itself"),
     (r"no fakeip record", "the router no longer knows which site this address stands for"),
     (r"^lookup .*(?:deadline exceeded|timeout|timed out)", "no DNS answer in time"),
     (r"nxdomain|no such host", "there is no such site name"),
     (r"^lookup .*empty result", "the site name has no address"),
+    # (the DNS server's connection, not the site's: that was not tried yet)
+    (r"^lookup .*connection refused", "no DNS answer (the connection was refused)"),
+    (r"^lookup .*connection reset", "no DNS answer (the connection was reset)"),
+    (r"^lookup .*(?:no route to host|network is unreachable)", "no DNS answer (the network could not be reached)"),
+    (r"^lookup .*(?:\beof$|closed network connection)", "no DNS answer (the connection was closed)"),
     (r"deadline exceeded|i/o timeout|timed out", "no answer in time"),
     (r"connection refused", "the connection was refused"),
     (r"connection reset", "the connection was reset"),
@@ -947,6 +953,8 @@ def log_reason(p: dict) -> dict | None:
     msg, _, context = p["msg"].partition(REQUEST)
     if m := DNS_FAILED.search(msg):
         server, more, span, name, reason = m.groups()
+        lookup = f"lookup {name}: {reason}"
+        reason = reason and (lookup if any(rx.search(lookup) for rx, _ in _REASONS) else f"no DNS answer ({reason})")
         rule = server.removesuffix("-domain-resolver")
         vpn = NO_INTERFACE in (reason or "") and rule != server
         cause = _why(reason or "", vpn)
@@ -966,6 +974,9 @@ def log_reason(p: dict) -> dict | None:
         reason = msg[dest.end():] if dest else ""
     if not (reason := reason.strip(" :")):
         return None
+    if (dest and tags and tags[-1][1] != "direct" and (name := re.search(r"\blookup ([^\s:]+)", reason))
+            and name[1] != dest[1].rpartition(":")[0]):
+        reason = "server's " + reason[name.start():]
     known = dict(x.split("=", 1) for x in context.split() if "=" in x)
     kind, tag = tags[-1].groups() if tags else ("", known.get("outbound", ""))
     via = "direct" if tag == "direct-out" else tag if SERVER_TAG.fullmatch(tag) else re.sub(r"(?:-urltest)?-out$", "", tag)
