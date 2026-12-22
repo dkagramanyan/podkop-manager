@@ -45,6 +45,8 @@ POLL_IDLE_SECONDS = 120  # ... and while nobody looks (its events still come at 
 CALM_CHECKS = 5          # connection checks that found nothing wrong run this many times less often
 FDS_HIGH, FDS_OK = 0.6, 0.4  # sing-box's open files against its limit: reported above, calm again below
 FILL_DELAY = 3           # s after the log stream starts: the lines it missed are looked for
+FILL_GAP = 60            # s at least between two such looks: a stream that breaks again and again is no load on the router
+FILL_TRIES = 3           # ... and so many of them when the router's buffer cannot be read
 CLOCK_OFF = 60           # s: a router's clock this far off is a wrong clock, less is the time its answer took
 STUCK_SECONDS = 300      # the router's watchdog (podkop-agent daemon) gave no sign of life for this long
 TRAFFIC_SECONDS = 60     # the router's traffic per server
@@ -131,6 +133,7 @@ class RouterRuntime:
         self.names_fp = ""
         self.request_logs = podkop.RequestLogContext()
         self.fill_task: asyncio.Task | None = None      # looks for the lines the log stream missed
+        self.fill_next = 0.0               # not before this time (monotonic)
         self.filled: collections.Counter = collections.Counter()    # those stored by it
         self.config: dict | None = None    # the last config-get
         self.draft: dict | None = None     # summary of the unapplied draft
@@ -568,18 +571,25 @@ class Hub:
         """After the log stream (re)starts: the lines the router wrote while
         nobody listened, from its own log buffer. They are stored and shown,
         nothing else: no alert and no server move for something that is over."""
-        started = time.time()
-        rt.wake.set()
-        await asyncio.sleep(FILL_DELAY)     # logread -f runs by now: no gap between the buffer and the stream
-        while not rt.online or rt.checked < started:      # its clock, time zone and boot time, as they are now
-            await asyncio.sleep(1)
-        try:
-            lines = await rt.agent.call("logs", "5000")
-        except AgentError as e:
-            log.info("log buffer of %s: %s", rt.row["host"], e.message)
+        for _ in range(FILL_TRIES):
+            # logread -f runs by then: no gap between the buffer and the stream
+            await asyncio.sleep(max(FILL_DELAY, rt.fill_next - time.monotonic()))
+            rt.fill_next = time.monotonic() + FILL_GAP
+            started = time.time()
+            rt.wake.set()
+            while not rt.online or rt.checked < started:      # its clock, time zone and boot time, as they are now
+                await asyncio.sleep(1)
+            try:
+                lines = await rt.agent.call("logs", "5000")
+            except AgentError as e:
+                log.info("log buffer of %s: %s", rt.row["host"], e.message)
+                continue
+            if not isinstance(lines, list):         # (null: the router could not put it together)
+                log.info("log buffer of %s: no answer", rt.row["host"])
+                continue
+            if self.routers.get(rt.id) is rt and (count := self.store_missed(rt, lines)):
+                self.publish({"type": "logs_filled", "router_id": rt.id, "count": count})
             return
-        if self.routers.get(rt.id) is rt and (count := self.store_missed(rt, lines)):
-            self.publish({"type": "logs_filled", "router_id": rt.id, "count": count})
 
     def store_missed(self, rt: RouterRuntime, lines: list[str]) -> int:
         """Stores the lines of the router's buffer that are not stored yet, with the time the router wrote them."""
@@ -589,16 +599,22 @@ class Hub:
         off = off if abs(off) > CLOCK_OFF else 0
         # the buffer starts at the router's boot; until its clock is set its lines have an older time
         boot = rt.checked - status["uptime"] if status.get("uptime") else 0
-        context, rows = podkop.RequestLogContext(), []
+        context, rows, times = podkop.RequestLogContext(), [], []
         for raw in lines:
             line = context.enrich(raw)
             if (t := podkop.log_time(raw, zone)) is not None:
                 rows.append((min(max(t + off, boot), now), raw, line))
+                times.append(t + off)
         if not rows:
             return 0
+        # stored lines to compare with: of this boot (the clock may start at the same time at each boot; 600 s:
+        # its time is not exact), and all of it if the clock was set back: those were stored at the right time
+        since = boot - 600
+        if not any(a - b > 86400 for a, b in zip(times, [*times[1:], now])):
+            since = max(since, min(r[0] for r in rows) - 86400)
         # the same text twice in one second is two lines: counted, not only looked up
         have = collections.Counter(podkop.raw_line(r["line"]) for r in self.db.q(
-            "SELECT line FROM logs WHERE router_id = ? AND t >= ?", rt.id, min(r[0] for r in rows) - 86400))
+            "SELECT line FROM logs WHERE router_id = ? AND t >= ?", rt.id, since))
         oldest, missed = now - self.db.get_setting("log_days", 14) * 86400, []
         rt.filled = collections.Counter()
         for t, raw, line in rows:
