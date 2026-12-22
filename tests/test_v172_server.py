@@ -336,6 +336,7 @@ class Buffer:
 def missed(tmp_path, monkeypatch):
     from podkop_manager import hub as hub_module
     monkeypatch.setattr(hub_module, "FILL_DELAY", 0)
+    monkeypatch.setattr(hub_module, "FILL_GAP", 0)
     db, hub, rt, rid = _hub(tmp_path)
     rt.agent, rt.online, rt.checked = Buffer(), True, time.time() + 5
     rt.status = {"uptime": 864000, "clock_off": 2, "router": {"utc_offset": "+0500"}}
