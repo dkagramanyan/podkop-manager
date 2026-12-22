@@ -182,12 +182,13 @@ class DB:
             with self.lock:
                 self.conn.executemany("UPDATE logs SET level = 'noise' WHERE id = ?", noise)
         self.set_setting("logs_noise_upto", upto)
-        # 1.72: the errors of a VPN rule whose tunnel is down are no noise any more (once)
-        if not self.get_setting("logs_vpn_shown"):
-            shown = [(p["level"], r["id"]) for r in self.q("SELECT id, line FROM logs WHERE level = 'noise' AND line LIKE '%no such network interface%'")
-                     if (p := parse_log(r["line"]))["level"] != "noise"]
-            self.many("UPDATE logs SET level = ? WHERE id = ?", shown)
-            self.set_setting("logs_vpn_shown", True)
+        # 1.72: the errors of a VPN rule whose tunnel is down are no noise any more (each line once: after the
+        # first time only those added since the last start, which are noise if 1.71 ran meanwhile)
+        shown = [(p["level"], r["id"]) for r in self.q("SELECT id, line FROM logs WHERE id > ? AND level = 'noise' AND line LIKE '%no such network interface%'",
+                                                       self.get_setting("logs_vpn_upto") or 0)
+                 if (p := parse_log(r["line"]))["level"] != "noise"]
+        self.many("UPDATE logs SET level = ? WHERE id = ?", shown)
+        self.set_setting("logs_vpn_upto", upto)
         # 1.28.0 kept a rule's keys with its probe parameters
         for r in self.q("SELECT router_id, section, keys FROM auto_rules WHERE keys != '[]'"):
             if r["section"] not in self.rule_keys(r["router_id"]):

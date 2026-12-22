@@ -56,7 +56,7 @@ def test_stored_errors_of_a_vpn_get_their_level_back_once(tmp_path):
     routine = "Tue Dec 22 13:13:00 2026 user.notice podkop: [info] ✅ DNS check passed"
     for line in (VPN_OPEN.format("a.example.com"), VPN_DNS.format("a.example.com"), VPN_PTR, routine):
         db.add_log(rid, line, "sing-box", "noise")
-    db.set_setting("logs_vpn_shown", None)                                 # a database of 1.71
+    db.set_setting("logs_vpn_upto", None)                                 # a database of 1.71
     db.conn.close()
     db = DB(tmp_path / "m.db")
     assert [r["level"] for r in db.logs(rid)] == ["error", "error", "noise", "noise"]
