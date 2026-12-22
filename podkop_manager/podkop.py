@@ -911,16 +911,11 @@ OUTBOUND = re.compile(r"\boutbound/([^\s\[]+)\[([^\]]+)\]")
 DNS_FAILED = re.compile(r"dns: server (\S+): (?:(\d+) more )?exchanges? failed (?:in (\w+), the last )?for (\S+?)\.? IN \w+(?:: (.*))?")
 _DEST = re.compile(r"\bconnection to (\S+)")
 _REASONS = [(re.compile(rx, re.I), text) for rx, text in (
-    (r"^server's lookup ", "DNS gave no address for the server itself"),
+    (r"^server's lookup ", "DNS has no address for the server itself"),
     (r"no fakeip record", "the router no longer knows which site this address stands for"),
     (r"^lookup .*(?:deadline exceeded|timeout|timed out)", "no DNS answer in time"),
     (r"nxdomain|no such host", "there is no such site name"),
     (r"^lookup .*empty result", "the site name has no address"),
-    # (the DNS server's connection, not the site's: that was not tried yet)
-    (r"^lookup .*connection refused", "no DNS answer (the connection was refused)"),
-    (r"^lookup .*connection reset", "no DNS answer (the connection was reset)"),
-    (r"^lookup .*(?:no route to host|network is unreachable)", "no DNS answer (the network could not be reached)"),
-    (r"^lookup .*(?:\beof$|closed network connection)", "no DNS answer (the connection was closed)"),
     (r"deadline exceeded|i/o timeout|timed out", "no answer in time"),
     (r"connection refused", "the connection was refused"),
     (r"connection reset", "the connection was reset"),
@@ -953,8 +948,6 @@ def log_reason(p: dict) -> dict | None:
     msg, _, context = p["msg"].partition(REQUEST)
     if m := DNS_FAILED.search(msg):
         server, more, span, name, reason = m.groups()
-        lookup = f"lookup {name}: {reason}"
-        reason = reason and (lookup if any(rx.search(lookup) for rx, _ in _REASONS) else f"no DNS answer ({reason})")
         rule = server.removesuffix("-domain-resolver")
         vpn = NO_INTERFACE in (reason or "") and rule != server
         cause = _why(reason or "", vpn)
@@ -975,7 +968,7 @@ def log_reason(p: dict) -> dict | None:
     if not (reason := reason.strip(" :")):
         return None
     if (dest and tags and tags[-1][1] != "direct" and (name := re.search(r"\blookup ([^\s:]+)", reason))
-            and name[1] != dest[1].rpartition(":")[0]):
+            and name[1] != dest[1].rpartition(":")[0] and re.search("nxdomain|no such host|empty result", reason, re.I)):
         reason = "server's " + reason[name.start():]
     known = dict(x.split("=", 1) for x in context.split() if "=" in x)
     kind, tag = tags[-1].groups() if tags else ("", known.get("outbound", ""))
@@ -990,4 +983,8 @@ def short_log(p: dict) -> dict | None:
     """The message of a parsed line for reading: {what, via, why} of log_reason,
     or None when the message itself is as good."""
     r = log_reason(p)
-    return {k: r[k] for k in ("what", "via", "why")} if r and r["what"] else None
+    if not r or not r["what"]:
+        return None
+    # (the DNS server refused it, say, not the site)
+    dns = not r["vpn"] and "DNS" not in r["why"] and DNS_FAILED.search(p["msg"])
+    return {"what": r["what"], "via": r["via"], "why": ("no DNS answer: " if dns else "") + r["why"]}
