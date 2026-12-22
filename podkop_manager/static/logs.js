@@ -103,13 +103,13 @@ export async function viewLogs(main, id) {
     const mine = ++askedProblems;
     loadedAt = Date.now();
     clearTimeout(soon); clearTimeout(again); clearTimeout(hovered); soon = null;
-    if (!quiet) { found = null; problems.classList.add("stale"); }
+    if (!quiet) problems.classList.add("stale");
     const qs = new URLSearchParams();
     if (since()) qs.set("since", String(since()));
     if (until()) qs.set("until", String(until()));
     let data;
     try { data = await api("GET", `/api/routers/${id}/logs/problems?${qs}`); } catch (e) {
-      if (mine !== askedProblems || left || found) return;
+      if (mine !== askedProblems || left || (quiet && found && !problems.classList.contains("stale"))) return;
       problems.classList.remove("stale");
       problemCount.textContent = "";
       put(problems, failed("The problems could not be loaded", e, () => loadProblems()));
@@ -374,7 +374,7 @@ export async function viewLogs(main, id) {
     source.value = f.source;
     segIn(levelSlot, [["all", "All"], ["warn", "Warnings"], ["error", "Errors"]], f.level, (v) => { f.level = v; drawTools(); load(); }, { label: "Level", small: true });
     put(chips,
-      f.pick ? chip(`Only: ${f.pick.title}`, "Show all lines again", () => { f.level = f.pick.level; f.pick = null; }) : null,
+      f.pick ? chip(`Lines about: ${f.pick.title}`, "Show all lines again", () => { f.level = f.pick.level; f.pick = null; }) : null,
       f.buffer ? chip(`The router's own log, read at ${hhmm(new Date(f.buffer.t * 1000))}`, "Back to the stored lines", () => { f.buffer = null; }) : null);
     chips.hidden = !chips.firstChild;
   };

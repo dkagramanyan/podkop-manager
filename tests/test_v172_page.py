@@ -159,7 +159,7 @@ def test_the_problems_come_first_and_lead_to_their_lines_and_page(logs):
     # its lines, and back
     page.click("#main .seg >> text=Errors")
     first.locator("text=Show lines").click()
-    expect(page.locator(".chip")).to_contain_text("Only: The VPN is switched off")
+    expect(page.locator(".chip")).to_contain_text("Lines about: The VPN is switched off")
     page.wait_for_function("document.querySelectorAll('.logline').length === 1")
     assert x.asked[-1]["q"] == "vpn_1-" and x.asked[-1]["level"] == "warn,error"
     page.click("[aria-label='Show all lines again']")
@@ -231,9 +231,13 @@ def test_a_slow_answer_does_not_replace_a_newer_one(logs):
             held.append((route, body))
         else:
             route.fulfill(json=body)
+    x.problems = [problem(f"Old {i}", f"o{i}") for i in range(6)]
     page = x.open()
+    expect(page.locator(".problem:visible")).to_have_count(5)
     page.route(re.compile(r"/logs(\?|/problems)"), slow)
     page.click("text=Last hour")
+    page.click("text=Show all 6")                    # what is still shown works meanwhile
+    expect(page.locator(".problem:visible")).to_have_count(6)
     page.click("text=7 days")
     expect(page.locator(".loglines")).to_contain_text("week.example")
     assert len(held) == 2
