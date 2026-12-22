@@ -345,7 +345,7 @@ guard_fetch() { echo "$1" >> "$D/fetched"; [ ! -f "$D/fetch-fails" ] && echo srs
 guard_decompile() { printf '{"version":3,"rules":[{"domain_suffix":["youtube.com","ytimg.com"],"domain":["www.youtube.com"]},{"ip_cidr":["5.6.7.0/24"]}]}' > "$2"; }
 guard_nft() { echo "$*" >> "$D/nft"; _t=nft-table; case "$*" in *res.conf|*_guard_r) _t=nft-rtable ;; esac
   case "$1" in -f) touch "$D/$_t" ;; delete) rm -f "$D/$_t" ;; list) [ -f "$D/$_t" ] ;; esac; }
-resolve_host() { echo "$1" >> "$D/resolved-names"; case "$1" in netflix.com) echo 45.57.40.1 ;; fast.com) echo 45.57.40.2 ;; esac; }
+resolve_all() { echo "$1" >> "$D/resolved-names"; case "$1" in netflix.com) echo 45.57.40.1 ;; fast.com) echo 45.57.40.2 ;; esac; }
 guard_resolve_start() {      # as the real one, but in the foreground
   if [ -s "$RUN/guard/own-domains" ] && { [ ! -f "$RUN/guard/resolved" ] || [ -z "$(find "$RUN/guard/resolved" -mmin -60)" ]; }; then
     touch "$RUN/guard/resolved"; guard_resolve_job; fi; }
