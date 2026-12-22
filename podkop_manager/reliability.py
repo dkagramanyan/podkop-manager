@@ -266,6 +266,8 @@ def _line_problem(p: dict) -> tuple[tuple, dict | None, int] | None:
         cause = "" if r["cause"] in ("no DNS answer", "no DNS answer in time") else _same(r["cause"])
         return ("dns_name", m[1], cause), r, int(m[2] or 1)
     if m := _DNS_DOWN.search(msg):
+        if podkop.NO_INTERFACE in msg and (rule := _resolver_rule(m[1] or m[2])):       # (behind the VPN that is down)
+            return ("vpn", rule), None, 1
         return ("dns_server", m[1] or m[2]), None, 1
     if p["level"] != "error":
         return None

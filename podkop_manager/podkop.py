@@ -927,7 +927,9 @@ _REASONS = [(re.compile(rx, re.I), text) for rx, text in (
 def _why(reason: str, vpn: bool) -> str:
     if NO_INTERFACE in reason:
         return "the VPN is not connected" if vpn else "the network interface is missing"
-    return next((text for rx, text in _REASONS if rx.search(reason)), reason)
+    text = next((text for rx, text in _REASONS if rx.search(reason)), reason)
+    # (the DNS server refused it, not the site: that was not tried yet)
+    return f"no DNS answer ({text})" if reason.startswith("lookup ") and text.startswith(("the connection was", "the network could")) else text
 
 
 def shorten(text: str) -> str:

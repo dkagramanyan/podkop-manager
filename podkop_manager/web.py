@@ -451,7 +451,8 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
         if not problem:
             return db.logs(rid, q, limit, split(source), split(level), since=since, until=until, first=first)
         levels = [x for x in ("warn", "error") if not level or x in split(level)]      # (the others belong to no problem)
-        rows = [r for r in (db.logs(rid, q, LOG_ROWS, split(source), levels, since=since, until=until, first=first) if levels else [])
+        # (the newest ones, as for /logs/problems)
+        rows = [r for r in (db.logs(rid, q, LOG_ROWS, split(source), levels, since=since, until=until) if levels else [])
                 if reliability.problem_key(podkop.parse_log(r["line"])) == problem]
         return rows[:limit] if first else rows[-limit:]
 
@@ -482,7 +483,7 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
         events = [dict(e, data=json.loads(e["data"])) for e in db.q(
             "SELECT t, type, data FROM events WHERE router_id = ? AND type IN ('vpn', 'vpn_down', 'vpn_up') ORDER BY id", rid)]
         return {"since": since, "until": until, "lines": len(rows), "switches": switches,
-                "problems": reliability.log_problems(rows, (rt.config or {}).get("config") or {}, events, until)}
+                "problems": reliability.log_problems(rows, (rt.config or {}).get("config") or {}, events, min(until, time.time()))}
 
     @app.get("/api/routers/{rid}/logs.txt", dependencies=[api])
     def logs_text(rid: int, q: str = "", source: str = "", level: str = "",
