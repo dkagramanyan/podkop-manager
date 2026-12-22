@@ -161,7 +161,7 @@ class RouterRuntime:
         self.server_errors: dict[str, list] = {}    # server -> times of its timeouts in sing-box's log, with the destination
         self.switch_after: dict[str, float] = {}    # rule -> no switch try before this time
         self.hold_after: dict[str, float] = {}      # rule -> no try to hold it again before this time
-        self.burst_at: dict[str, float] = {}        # server -> when its last burst of errors was counted
+        self.burst_at: dict[str, float] = {}        # server_key -> when its last burst of errors was counted
         self.site_bad_since: dict[str, float] = {}  # rule -> since when none of its sites opened (1.69)
         self.restart_spent: set[str] = set()        # rules a restart did not bring back (none again until they work)
         self.site_ok_seen: set[str] = set()         # rules whose sites opened since this manager started
@@ -648,7 +648,11 @@ class Hub:
         # goes around podkop is not a server's fault.) A segment's failure counts for the
         # rule whose server it uses (after blame() no other rule on that server works).
         held = set(self.hold_list(rt.id))      # a held rule moves only this way: whatever auto_switch says
-        owners = {rule: podkop.tag_rule(servers.get(rule, "")) or rule for rule in rules}
+        links, owners = podkop.tag_links(cfg["config"]), {}
+        for rule in rules:
+            own = links.get(servers.get(rule), (rule,))[0]
+            # (the owner may be on another server now: moved, or the segment uses one server of it)
+            owners[rule] = own if servers.get(own) == servers.get(rule) else rule
         failed = {}                            # rule -> the site to test its servers with: its own first
         for rule, v in rules.items():
             if (v["state"] == "bad" and all(x.get("server") for x in v["sites"].values())
@@ -773,14 +777,15 @@ class Hub:
         rt.recent_bad[tag] = now
         self._degraded(rt, tag, now)
         # several servers fail at once: the provider's line or the router, not the servers
-        # (nor those whose burst came first)
+        # (nor those whose burst came first); a server that several rules list is one
+        cfg = (rt.config or {}).get("config") or {}
+        links = podkop.tag_links(cfg)
         failing = ({t for t, v in rt.server_errors.items() if v and now - v[-1][0] < sites.ERRORS_SECONDS}
                    | {t for t, last in rt.recent_bad.items() if now - last < sites.ERRORS_SECONDS})
-        if len(failing) < sites.LINE_TAGS:
+        if len({podkop.server_key(links[t][1]) if t in links else t for t in failing}) < sites.LINE_TAGS:
             self.bad_burst(rt, tag, now)
         else:
             self._undo_bursts(rt, failing, now)
-        cfg = (rt.config or {}).get("config") or {}
         # the rule the server belongs to: segments that send through it have the same selection
         rule = podkop.tag_rule(tag)
         if (reliability.selections(cfg, rt.proxies).get(rule) != tag
@@ -813,13 +818,12 @@ class Hub:
         """A burst of errors of one server (at most one counted in ERRORS_SECONDS);
         BAD_BURSTS of them in BAD_WINDOW mark it bad for BAD_DAYS."""
         now = time.time() if now is None else now
-        if now - rt.burst_at.get(tag, 0) < sites.ERRORS_SECONDS:
-            return
-        rt.burst_at[tag] = now
         rule, link = podkop.tag_links((rt.config or {}).get("config") or {}).get(tag, ("", ""))
-        if not link:
+        key = podkop.server_key(link)       # (other rules may list it too: one server, one burst)
+        if not link or now - rt.burst_at.get(key, 0) < sites.ERRORS_SECONDS:
             return
-        key, bad = podkop.server_key(link), self.db.get_setting(f"bad_servers:{rt.id}", {}) or {}
+        rt.burst_at[key] = now
+        bad = self.db.get_setting(f"bad_servers:{rt.id}", {}) or {}
         b = bad.get(key) or {}
         b.update(name=podkop.link_name(link), host=podkop.link_host(link), rule=rule,
                  bursts=[t for t in b.get("bursts", []) if now - t < sites.BAD_WINDOW] + [now])
@@ -921,7 +925,8 @@ class Hub:
         sec = next((x for x in ((rt.config or {}).get("config") or {}).get("sections", []) if x.get("name") == rule), None)
         opts = (sec or {}).get("options") or {}
         if opts.get("proxy_config_type") != "urltest":
-            if opts.get("connection_type") == "proxy":
+            # (without the selections it is not known whose server failed)
+            if opts.get("connection_type") == "proxy" and rt.proxies:
                 self._not_moved(rt, rule, why, "it does not choose its server by URLTest")
             return None
         if "server-switch" not in (((rt.status or {}).get("agent") or {}).get("capabilities") or []):

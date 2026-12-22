@@ -152,6 +152,18 @@ def test_no_move_when_the_segments_and_the_other_rules_all_fail(tmp_path):
     assert rt.agent.moves == []
 
 
+@pytest.mark.parametrize("to", ["main-urltest", "main-2"])
+def test_a_segment_on_another_server_than_main_now_does_not_move_main(tmp_path, to):
+    """main was moved (it is on main-3, and works); the segment follows podkop's URLTest or one fixed server."""
+    db, hub, rt = _hub(tmp_path, _segment("meta", "meta", to), _urltest("yt", community_lists=["youtube"]),
+                       _urltest("main", user_domains=["shop.example.com"]))
+    next(g for g in rt.proxies["groups"] if g["name"] == "main-out")["now"] = "main-3-out"
+    rt.agent.shut = {"www.instagram.com"}
+    _check(hub, rt, 3)
+    assert rt.sites["rules"]["main"]["state"] == "ok" and rt.agent.moves == []
+    assert [e["section"] for e in _events(db, rt, "server_not_moved")] == ["meta"]
+
+
 # --- the test site of a move asked for by the log ---------------------------------------------------
 
 def test_only_a_web_port_gives_the_test_site(tmp_path):
@@ -210,6 +222,19 @@ def test_an_outage_leaves_an_older_mark_alone(tmp_path, clock):
         _fail(hub, rt, f"{r}-1-out")
     after = hub.bad_servers(rt.id)
     assert list(after) == list(before) and [b["until"] for b in after.values()] == [b["until"] for b in before.values()]
+
+
+def test_one_bad_server_listed_in_three_rules_is_not_the_line(tmp_path, clock):
+    rules = [_urltest(r) for r in ("a", "b", "c")]
+    for s in rules:
+        s["options"]["urltest_proxy_links"][0] = f"vless://u@shared.example:443#{s['name']}"
+    db, hub, rt = _hub(tmp_path, *rules)
+    for bad in ([], ["vless://u@shared.example:443"]):          # one burst of it, then the second in a day
+        for r in ("a", "b", "c"):
+            clock[0] += 10
+            _fail(hub, rt, f"{r}-1-out")
+        assert list(hub.bad_servers(rt.id)) == bad
+        clock[0] += 3600
 
 
 # --- podkop's restart for shut rules: a busy router is asked again -----------------------------------
@@ -311,6 +336,24 @@ def test_a_rule_that_cannot_be_moved_is_reported_once_an_hour(tmp_path, clock):
     _check(hub, rt, 1)
     assert [x["why"] for x in _events(db, rt, "server_not_moved")][0] == "its sites did not open"
     assert len(_events(db, rt, "server_not_moved")) == 2
+
+
+def test_segments_of_a_rule_with_one_server_are_reported_as_that_rule(tmp_path):
+    one = {"name": "main", "type": "section", "options": {
+        "connection_type": "proxy", "proxy_config_type": "url", "proxy_string": "vless://u@one.example:443#one"}}
+    db, hub, rt = _hub(tmp_path, _segment("meta", "meta"), _segment("discord", "discord"), one,
+                       _urltest("yt", community_lists=["youtube"]))
+    rt.agent.shut = {"www.instagram.com", "discord.com"}
+    _check(hub, rt, 3)
+    assert [e["section"] for e in _events(db, rt, "server_not_moved")] == ["main"]
+
+
+def test_nothing_is_reported_while_the_rules_servers_are_not_known(tmp_path):
+    db, hub, rt = _hub(tmp_path, _segment("meta", "meta"), _urltest("main", user_domains=["shop.example.com"]))
+    rt.proxies = None                               # sing-box's API did not answer
+    rt.agent.shut = {"www.instagram.com"}
+    _check(hub, rt, 3)
+    assert rt.agent.moves == [] and _events(db, rt, "server_not_moved") == []
 
 
 def test_an_agent_that_cannot_move_a_rule_is_reported(tmp_path):
