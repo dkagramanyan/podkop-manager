@@ -145,6 +145,28 @@ def test_one_segments_dead_site_does_not_move_main_while_another_on_its_server_o
     assert rt.agent.moves == [] and not rt.site_fails.get("main")
 
 
+def test_a_segments_dead_site_does_not_stop_mains_own_moves(tmp_path, clock):
+    """No server of main opens the segment's site: that site waits NONE_PAUSE, main only SWITCH_PAUSE."""
+    db, hub, rt = _hub(tmp_path, _segment("meta", "meta"), _urltest("main"), _urltest("yt", community_lists=["youtube"]))
+    real = rt.agent.call
+
+    async def call(name, *args, payload=None, timeout=60):
+        r = await real(name, *args, payload=payload, timeout=timeout)
+        return {"section": args[0], "switched": False, "reason": "none of its servers opens the site"} if name == "server-switch" else r
+    rt.agent.call = call
+    rt.agent.shut = set(sites.picks(rt.config["config"], {}, {})["meta"]["domains"])
+    _check(hub, rt)
+    assert [m[0] for m in rt.agent.moves] == ["main"]
+    clock[0] += sites.SWITCH_PAUSE + 1
+    _check(hub, rt)
+    assert len(rt.agent.moves) == 1                     # the dead site is not tested again yet
+    _fail(hub, rt, "main-1-out")                        # but a server that fails real connections is left
+    assert len(rt.agent.moves) == 2
+    clock[0] += sites.NONE_PAUSE + 1
+    _check(hub, rt)
+    assert len(rt.agent.moves) == 3
+
+
 def test_no_move_when_the_segments_and_the_other_rules_all_fail(tmp_path):
     db, hub, rt = _hub(tmp_path, _segment("meta", "meta"), _urltest("yt", community_lists=["youtube"]), _urltest("main"))
     rt.agent.shut = {"www.instagram.com", "www.youtube.com"}

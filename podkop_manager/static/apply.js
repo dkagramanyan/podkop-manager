@@ -224,7 +224,7 @@ export async function openApply(id, { base, config, note, trigger, done }) {
           : job.state === "rejected" ? "The router refused these settings" : "These settings did not stay on the router"));
         checks.className = "checks bad";
       }
-      put(result, h("div", { class: `result ${ok ? "ok" : "bad"}` }, ok ? (job.state === "applied" ? (job.hot ? `Applied without restarting podkop: ${((job.message || "").match(/\((.*)\)/) || [])[1] || "only sing-box's config changed"}.${job.reloaded ? " Open connections were cut once; apps reconnect." : ""}` : "Applied, podkop is running.") : job.message)
+      put(result, h("div", { class: `result ${ok ? "ok" : "bad"}` }, ok ? (job.state === "applied" ? (job.hot ? `Applied without restarting podkop: ${((job.message || "").match(/\((.*)\)/) || [])[1] || "only sing-box's config changed"}.${job.reloaded ? " Open connections were cut once; apps reconnect." : ""}` : "Applied, podkop is running.") + ((job.message || "").includes("DNS was not checked") ? " The provider's line is down, so DNS was not checked." : "") : job.message)
         : job.state === "reverted" ? `podkop did not start with these settings, so the router put the old ones back: ${job.reason || job.message}`
           : job.state === "unknown" ? `${job.message || "No answer from the router"}. Overview shows what it runs now; the draft is kept.`
             : job.message));

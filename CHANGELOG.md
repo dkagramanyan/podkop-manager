@@ -3,6 +3,80 @@
 Versions are podkop-probe's (`probe.sh`); a release also carries
 podkop-agent and podkop-manager.
 
+## 1.71.0 — 2026-12-22
+
+Fixes from a review against a router's log (agent 0.40.0, manager 0.58.0).
+Update the manager, then **Update agent** on each router.
+
+**Failing servers**
+- **A failing server moves its own rule.** The manager picked the first rule
+  that used the server. With segments listed before main that was a segment,
+  and nothing happened: main stayed on the failing server.
+- Site checks: when the sites of a segment do not open, this counts for the
+  rule whose server it uses, so main moves even without a site of its own.
+  A dead site of a segment does not stop main's other moves.
+- A move asked for by the log is tested with a website (port 443), not with
+  a mail or push server's name.
+- When 3 or more servers fail within 5 minutes, the line is at fault: none is
+  marked bad, and marks just made for the first ones are taken back. One
+  server that several rules list counts once.
+- Every server switch, refused switch and try that moved nothing is a
+  podkop-agent line on the Logs page. A failing rule that cannot be moved
+  gives an event, at most once an hour.
+- Restart podkop when a rule's sites stay shut: a router busy with an apply is
+  asked again after 5 minutes. Before, the rule's only try was used up.
+- Self-heal: a rule that goes down while a probe runs for another rule gets
+  its own probe.
+- Safe mode: no servers are moved or held, VPN devices are saved without a
+  reload, and the boot copy's table of resolved addresses is removed once
+  sing-box runs. Uninstall removes that table too.
+
+**Applying settings**
+- **No needless cuts.** An apply that leaves sing-box's config the same (a
+  server's new name) no longer reloads it. When a reload was needed, the
+  dialog says that open connections were cut once.
+- **An apply during an outage is kept**, with a note that DNS was not checked,
+  instead of two podkop restarts and a revert. A missing outbound or a dead
+  sing-box is still undone.
+- **Keys whose links differ at every read** (3x-ui picks sid, spx and sni of a
+  REALITY server anew each time) no longer cause an apply every 10 minutes,
+  and the probe's results and the traffic find their key again. If a provider
+  changes only the sni or sid, rules that take every server of a key get it
+  with the next change of the server list.
+- An upgraded podkop-engine is seen at once, not after a reboot; `status`
+  returns `engine_rev`.
+- Kill switch: all IPv4 addresses of a name are kept, and a round without DNS
+  answers keeps the old list. The copy of podkop's IP lists stays usable when
+  a rule without lists is added or removed.
+- The job's log says how long the settings check and the config build took.
+
+**Logs and alerts**
+- The summary names the sites that got no DNS answer; a failure of the DNS
+  server itself is shown separately.
+- Routine lines (the hourly list update, the strict guard, the VPN's start and
+  stop) are unimportant lines now, hidden unless **Show unimportant lines** is
+  on. Lines stored before the update keep their old level.
+- Connection health no longer records normal VPN connects and the engine's
+  start-up notes as failures; a failed VPN handshake is recorded.
+- Dates and times are both in the browser's clock; errors of different servers
+  are not joined into one row; a downloaded log says which router it is from.
+- An alert that was already over does not come back after a restart of the
+  manager, and a notification waiting for its next try is not lost when it
+  stops.
+- **Nightly probe**: "Next run in" counts on the server's clock, and the pages
+  say "Server time" where the browser's clock differs.
+
+**Security and data**
+- Login: wrong tries are also counted per connecting address (50 in 10
+  minutes), so a forged X-Forwarded-For does not get around the limit of 10.
+- `PODKOP_MANAGER_BIND` in `.env`: 127.0.0.1 behind a proxy on the same
+  server. The default is unchanged (every address).
+- **Settings → Keep logs for** 1, 3, 7 or 14 days (default 14). Backups no
+  longer contain the logs, and restoring one empties them. Older daily copies
+  still have them until they are replaced (14 days).
+- New notification: the daily backup failed.
+- Manual: going back after an update, defaults to look at outside Russia.
+
 ## 1.70.0 — 2026-12-22
 
 The router's load over time (agent 0.39.0, manager 0.57.0). Update the

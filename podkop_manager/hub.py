@@ -168,6 +168,7 @@ class RouterRuntime:
         self.site_alone: dict[tuple, int] = {}      # (rule, site) -> rounds in a row it failed by itself
         self.server_errors: dict[str, list] = {}    # server -> times of its timeouts in sing-box's log, with the destination
         self.switch_after: dict[str, float] = {}    # rule -> no switch try before this time
+        self.none_sites: dict[tuple[str, str], float] = {}  # (rule, a segment's site no server opened) -> not tested again before
         self.hold_after: dict[str, float] = {}      # rule -> no try to hold it again before this time
         self.burst_at: dict[str, float] = {}        # server_key -> when its last burst of errors was counted
         self.site_bad_since: dict[str, float] = {}  # rule -> since when none of its sites opened (1.69)
@@ -675,7 +676,10 @@ class Hub:
             others = [x["state"] for r, x in rules.items() if owners[r] != rule and x["state"] != "none"]
             if (rt.site_fails[rule] >= sites.SWITCH_AFTER and (opts.get("auto_switch", True) or rule in held)
                     and (not others or "ok" in others)):
-                self._background(rt, self.switch_server(rt, rule, site, "its sites did not open"))
+                # a segment's site, not its own: when no server opens it, only that site waits
+                other = site not in rules.get(rule, {}).get("sites", {})
+                if not other or time.time() >= rt.none_sites.get((rule, site), 0):
+                    self._background(rt, self.switch_server(rt, rule, site, "its sites did not open", other))
         self.restart_check(rt, opts)
 
     def restart_check(self, rt: RouterRuntime, opts: dict, now: float | None = None) -> None:
@@ -927,10 +931,11 @@ class Hub:
         if changed:
             rt.wake.set()
 
-    async def switch_server(self, rt: RouterRuntime, rule: str, site: str, why: str) -> dict | None:
+    async def switch_server(self, rt: RouterRuntime, rule: str, site: str, why: str, other: bool = False) -> dict | None:
         """The router tests each server of the rule with the site and moves the
         rule to the fastest that opens it, for SWITCH_LEASE (agent server-switch).
-        At most one try per rule in SWITCH_PAUSE; URLTest rules only."""
+        At most one try per rule in SWITCH_PAUSE; URLTest rules only. other: the
+        site is a segment's; that it is dead must not stop the rule's own moves."""
         now = time.time()
         if now < rt.switch_after.get(rule, 0) or _safe_mode(rt):
             return None
@@ -956,7 +961,10 @@ class Hub:
             return None
         log.info("router %s: %s (%s): %s", rt.id, rule, why, r)
         if str(r.get("reason", "")).startswith("none"):     # the site itself, or every server: not soon again
-            rt.switch_after[rule] = time.time() + sites.NONE_PAUSE
+            if other:
+                rt.none_sites[(rule, site)] = time.time() + sites.NONE_PAUSE
+            else:
+                rt.switch_after[rule] = time.time() + sites.NONE_PAUSE
         if r.get("switched"):
             rt.site_fails[rule] = 0
             rt.wake.set()           # its new server on the pages at once

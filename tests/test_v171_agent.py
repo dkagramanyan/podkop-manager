@@ -503,7 +503,7 @@ def test_the_dialog_says_that_connections_were_cut_only_when_they_were(tmp_path,
                 return {"job": "1-1"}
             if name == "job":
                 return {"state": "applied", "hot": True, "reloaded": reloaded,
-                        "message": "applied without restarting podkop (only servers changed)"}
+                        "message": "applied without restarting podkop (only servers changed)" + ("" if reloaded else f"; {NOTE}")}
             return await super().call(name, *args, payload=payload, **kwargs)
 
     class ApplyHub(Hub):
@@ -537,7 +537,7 @@ def test_the_dialog_says_that_connections_were_cut_only_when_they_were(tmp_path,
             page.wait_for_selector(".result.ok")
             text = page.locator(".result.ok").inner_text()
             assert text == "Applied without restarting podkop: only servers changed." + (
-                " Open connections were cut once; apps reconnect." if reloaded else "")
+                " Open connections were cut once; apps reconnect." if reloaded else " The provider's line is down, so DNS was not checked.")
             # and so does the events list (an older agent does not say: it always reloaded)
             said = page.evaluate("async (d) => (await import('/static/model.js')).EVENT_TEXT.applied(d)", {"hot": True, "restarted": True, "reloaded": reloaded})
             assert ("reloaded them" in said) == reloaded
