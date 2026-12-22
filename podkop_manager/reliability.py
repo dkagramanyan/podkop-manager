@@ -16,7 +16,8 @@ DEFAULTS = {"enabled": False, "auto_recover": False, "interval": 60,
 
 
 def identity(link: str) -> str:
-    return hashlib.sha256(link.split("#", 1)[0].encode()).hexdigest()
+    from . import podkop       # (podkop imports this module)
+    return hashlib.sha256(podkop.bare_link(link).encode()).hexdigest()
 
 
 def settings(value: dict) -> dict:

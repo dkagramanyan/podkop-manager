@@ -2,7 +2,7 @@
 
 import { pageHead, seg } from "./shell.js";
 import { S } from "./state.js";
-import { ago, api, confirmDialog, duration, h, hhmm, icon, longWhen, modal, plural, put, toast } from "./ui.js";
+import { ago, api, confirmDialog, duration, h, hhmm, icon, longWhen, modal, plural, put, serverClock, serverOffset, toast } from "./ui.js";
 
 // --- keys and usage -----------------------------------------------------------------------------------
 
@@ -258,7 +258,8 @@ export async function viewUsage(main, id) {
           v.period, (x) => { v.period = x; redraw(); }, { label: "Period" })),
       h("div", { class: "row", style: "gap: 16px" },
         h("div", { class: "field" }, h("label", { for: "ek-reset" }, "Resets at"),
-          h("input", { class: "input mid num", id: "ek-reset", type: "time", value: v.reset_time, oninput: (e) => { v.reset_time = e.target.value; } })),
+          h("input", { class: "input mid num", id: "ek-reset", type: "time", value: v.reset_time, oninput: (e) => { v.reset_time = e.target.value; } }),
+          serverClock() ? h("span", { class: "help" }, serverClock().slice(2)) : null),
         h("div", { class: "field" }, h("label", { for: "ek-thr" }, "Act at"),
           h("div", { class: "unit" }, h("input", { class: "input mid", id: "ek-thr", inputmode: "numeric", value: String(v.threshold),
             oninput: (e) => { v.threshold = e.target.value; } }), h("span", {}, "%")))),
@@ -339,11 +340,10 @@ export function nightlyProbeCard(id) {
     }
     const next = [ps.schedule, ps.schedule2].filter(Boolean).map((s) => {
       const [hh, mm] = s.split(":").map(Number);
-      const t = new Date(); t.setHours(hh, mm, 0, 0);
-      if (t <= new Date()) t.setDate(t.getDate() + 1);
-      return t;
+      const now = (Date.now() / 1000 + serverOffset() * 60) % 86400;         // seconds since midnight on the manager's clock
+      return (hh * 3600 + mm * 60 - now + 86400) % 86400;
     }).sort((a, b) => a - b)[0];
-    if (next) out.push(`Next run in ${duration((next - new Date()) / 1000)}.`);
+    if (next !== undefined) out.push(`Next run in ${duration(next)}.`);
     return out.join(" ");
   };
   const draw = () => {
@@ -381,10 +381,10 @@ export function nightlyProbeCard(id) {
       h("div", { class: "form-grid" },
         h("label", { class: "lbl", for: "probe-sched" }, "Every night at"),
         h("div", { class: "ctl" }, h("input", { id: "probe-sched", type: "time", class: "input mid num", style: "width: 110px", value: probe.schedule || "",
-          onchange: (e) => save({ schedule: e.target.value }) }), h("span", { class: "help" }, "Empty: off")),
+          onchange: (e) => save({ schedule: e.target.value }) }), h("span", { class: "help" }, `Empty: off${serverClock()}`)),
         h("label", { class: "lbl", for: "probe-sched2" }, "And in the evening at"),
         h("div", { class: "ctl" }, h("input", { id: "probe-sched2", type: "time", class: "input mid num", style: "width: 110px", value: probe.schedule2 || "",
-          onchange: (e) => save({ schedule2: e.target.value }) }), h("span", { class: "help" }, "Servers are busiest in the evening. Empty: off"))),
+          onchange: (e) => save({ schedule2: e.target.value }) }), h("span", { class: "help" }, `Servers are busiest in the evening. Empty: off${serverClock()}`))),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!probe.auto_apply, onchange: (e) => save({ auto_apply: e.target.checked }) }),
         h("span", {}, "Apply the result by itself")),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!probe.fix_fingerprint, onchange: (e) => save({ fix_fingerprint: e.target.checked }) }),

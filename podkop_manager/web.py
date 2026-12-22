@@ -58,7 +58,9 @@ def check_password(password: str, stored: str) -> bool:
 
 
 LOGIN_FAILURES = 10      # wrong logins from one address in LOGIN_WINDOW seconds ...
+LOGIN_PEER_FAILURES = 50    # ... or from one connecting peer (a proxy, or whoever sends another X-Forwarded-For each time) ...
 LOGIN_WINDOW = 600       # ... and it waits that long before another try
+LOG_DAYS = (1, 3, 7, 14)
 
 
 def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str = "admin",
@@ -127,6 +129,7 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
         return FileResponse(STATIC / "login.html", headers=NO_CACHE)
 
     failures: dict[str, list[float]] = {}     # client address -> times of its login tries not (yet) right
+    peer_failures: dict[str, list[float]] = {}     # the same for the address the connection comes from
     # logins that are still good: {session id: expiry}; kept in the database so a restart logs nobody out
     sessions: dict[str, float] = {k: v for k, v in (db.get_setting("sessions") or {}).items() if v > time.time()}
 
@@ -135,22 +138,27 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
 
     @app.post("/login")
     async def login(request: Request):
-        addr = request.client.host if request.client else ""
+        addr = peer = request.client.host if request.client else ""
         if secure_cookies:      # behind the TLS proxy every client has the proxy's address: the one it reports
             addr = request.headers.get("x-forwarded-for", "").split(",")[-1].strip() or addr
         now = time.time()
         # one list per address, changed in place, and a try counts from its start: requests
         # sent at the same time must not each see an empty list while the slow hash runs
-        recent = failures.setdefault(addr, [])
-        recent[:] = [t for t in recent if now - t < LOGIN_WINDOW]
-        if len(recent) >= LOGIN_FAILURES:
-            return RedirectResponse("/login?bad=locked", status_code=303)
-        recent.append(now)
+        # (the peer first: a list for each made-up address would fill the memory)
+        for tries, who, most in ((peer_failures, peer, LOGIN_PEER_FAILURES), (failures, addr, LOGIN_FAILURES)):
+            recent = tries.setdefault(who, [])
+            recent[:] = [t for t in recent if now - t < LOGIN_WINDOW]
+            if len(recent) >= most:
+                return RedirectResponse("/login?bad=locked", status_code=303)
+        peer_failures[peer].append(now)
+        failures[addr].append(now)
         form = await request.form()
         name_ok = hmac.compare_digest(str(form.get("user", "")).strip().encode(), username.encode())
         # the slow hash runs off the event loop, so guessing can't stall the live updates
         if await asyncio.to_thread(check_password, str(form.get("password", "")), password_hash) and name_ok:
             failures.pop(addr, None)
+            with contextlib.suppress(ValueError):
+                peer_failures[peer].remove(now)      # only this try: somebody else behind the same proxy may be guessing
             sid = secrets.token_hex(16)
             for old in [k for k, v in sessions.items() if v <= now]:
                 del sessions[old]
@@ -186,8 +194,18 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
     async def manager_info():
         missing = hub.local_probe_missing()
         return {"version": __version__, "release": release_tag(hub.src), "public_key": keys["public"],
+                # the clock of the nightly probe, quiet hours, the daily summary and the keys' resets, in minutes
+                "utc_offset": (time.localtime().tm_gmtoff or 0) // 60, "log_days": db.get_setting("log_days", 14),
                 "local_probe": {"ready": not missing, "missing": missing, "engine": hub.engine,
                                 "forward_line": "" if missing else forward_line(hub.forward_public())}}
+
+    @app.put("/api/manager", dependencies=[api])
+    async def manager_settings(body: dict):
+        """log_days: how long log lines and connection observations are stored (the hourly prune)."""
+        if type(body.get("log_days")) is not int or body["log_days"] not in LOG_DAYS:
+            raise HTTPException(400, "log_days must be 1, 3, 7 or 14")
+        db.set_setting("log_days", body["log_days"])
+        return {"log_days": body["log_days"]}
 
     @app.get("/api/schema", dependencies=[api])
     async def schema():

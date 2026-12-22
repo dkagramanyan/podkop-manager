@@ -4,7 +4,7 @@ import { updateAgent } from "./agent.js";
 import { loadRouters } from "./app.js";
 import { drawSide, pageHead, routerList, routerState } from "./shell.js";
 import { S } from "./state.js";
-import { ago, api, h, longWhen, modal, put, quietDraw, shortWhen, steadyRouter, toast } from "./ui.js";
+import { ago, api, h, longWhen, modal, put, quietDraw, shortWhen, serverClock, steadyRouter, toast } from "./ui.js";
 import { busyClick } from "./usage.js";
 
 // --- settings (the manager's) -------------------------------------------------------------------------------
@@ -138,7 +138,7 @@ export async function viewSettings(main) {
       } catch (e) { put(out, h("p", { class: "problem-box" }, e.message)); go.disabled = false; }
     };
     const m = modal({ title: "Restore a backup?", narrow: true,
-      body: [h("p", { class: "small" }, "Everything in this manager is replaced by the backup: routers, keys, rules, configs, history and the SSH key."),
+      body: [h("p", { class: "small" }, "Everything in this manager is replaced by the backup: routers, keys, rules, configs, history and the SSH key. The stored logs are deleted: a backup has none."),
         h("div", { class: "field" }, h("label", { for: "bak-file" }, "Backup file"), file), out],
       foot: [h("span"), h("div", { class: "row" }, h("button", { type: "button", class: "btn", onclick: () => m.close() }, "Cancel"), go)] });
   };
@@ -178,7 +178,13 @@ export async function viewSettings(main) {
             h("code", { class: "grow", style: "font-size: 12px; line-height: 1.5; color: var(--text-2); word-break: break-all" }, info.public_key),
             h("button", { type: "button", class: "btn xs", onclick: async () => {
               try { await navigator.clipboard.writeText(info.public_key); toast("Key copied"); } catch { toast("Select the key and copy it", true); }
-            } }, "Copy"))),
+            } }, "Copy")),
+          h("div", { class: "field" }, h("label", { for: "log-days" }, "Keep logs for"),
+            h("select", { id: "log-days", class: "input mid", onchange: async (e) => {
+              try { Object.assign(info, await api("PUT", "/api/manager", { log_days: +e.target.value })); toast("Saved"); }
+              catch (err) { toast(err.message, true); draw(); }
+            } }, [1, 3, 7, 14].map((n) => h("option", { value: n, selected: n === (info.log_days || 14) }, n === 1 ? "1 day" : `${n} days`))),
+            h("span", { class: "help" }, "The routers' log lines and connection errors, which name the sites people open. Saved right away; older ones are deleted within an hour"))),
         h("section", { class: "card pad", "aria-labelledby": "s-acc", style: "gap: 12px" },
           h("h2", { id: "s-acc" }, "Login"),
           h("span", { class: "small muted" }, "Login and password are set in .env (PODKOP_MANAGER_USER, PODKOP_MANAGER_PASSWORD)"),
@@ -186,7 +192,7 @@ export async function viewSettings(main) {
             h("form", { method: "post", action: "/logout", style: "display: contents" }, h("button", { type: "submit", class: "btn" }, "Log out")))),
         h("section", { class: "card pad", "aria-labelledby": "s-bak", style: "gap: 12px" },
           h("h2", { id: "s-bak" }, "Backup"),
-          h("span", { class: "small muted" }, "Everything in one file: routers, keys, rules, configs, history and the SSH key. Keep it private."),
+          h("span", { class: "small muted" }, "Everything but the logs in one file: routers, keys, rules, configs, history and the SSH key. Keep it private."),
           h("div", { class: "row" },
             h("a", { class: "btn", href: "/api/backup", download: "" }, "Download backup"),
             h("button", { type: "button", class: "btn", onclick: restore }, "Restore…")),
@@ -234,8 +240,9 @@ export async function viewSettings(main) {
       field("telegram_chat", "Telegram chat id", "text", "your id or a group's, e.g. 123456789"),
       field("webhook_url", "Webhook URL (JSON POST)", "url", "https://…"),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: notifyS.daily, onchange: (e) => { notifyS.daily = e.target.checked; } }),
-        h("span", {}, "A daily summary at 9:00")),
+        h("span", {}, `A daily summary at 9:00${serverClock()}`)),
       field("quiet", "Quiet hours", "text", "e.g. 23:00-08:00: Telegram messages come without a sound then"),
+      serverClock() ? h("span", { class: "help" }, serverClock().slice(2)) : null,
       notifyEvents.length ? h("details", { class: "small", open: eventsOpen, ontoggle: (ev) => { eventsOpen = ev.target.open; } },
         h("summary", {}, `Which events send a message: ${notifyEvents.length - (notifyS.off || []).length} of ${notifyEvents.length}`),
         eventGroups().map(([name, list]) => h("div", { class: "stack", style: "gap: 4px; margin-top: 10px" },

@@ -145,7 +145,7 @@ export async function viewLogs(main, id) {
         } }, label))),
     seg([["all", "All"], ["warn", "Warnings"], ["error", "Errors"]], f.level, (v) => { f.level = v; drawTools(); load(); },
       { label: "Level", disabled: !!f.buffer }),
-    // a time range of the stored lines (this server's clock)
+    // a time range of the stored lines (this browser's clock)
     h("span", { class: "row", style: "gap: 6px" },
       h("label", { for: "log-from", class: "xs muted" }, "From"),
       h("input", { type: "datetime-local", class: "input", id: "log-from", value: f.from, disabled: !!f.buffer, style: "width: auto",

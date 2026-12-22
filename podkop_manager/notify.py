@@ -83,6 +83,7 @@ TEXT = {
     "fds_ok": lambda d: f"sing-box's open files are back to {d.get('open')}",
     "router_offline": lambda d: f"the manager cannot reach the router: {d.get('message') or ''}",
     "router_online": lambda d: "the router answers again",
+    "backup_failed": lambda d: f"the daily backup failed, tried again every hour: {d.get('message') or ''}",
 }
 
 

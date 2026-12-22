@@ -36,7 +36,7 @@ Needs Docker with the compose plugin.
 ```sh
 git clone https://github.com/dkagramanyan/podkop-manager
 cd podkop-manager
-cp .env.example .env && chmod 600 .env   # set your login and password in it
+cp .env.example .env && chmod 600 .env   # set your login, password and time zone (TZ) in it
 docker compose up -d --build
 ```
 

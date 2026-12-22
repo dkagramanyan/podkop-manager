@@ -32,6 +32,9 @@ OK_JOB_STATES = {"applied", "saved", "unchanged"}
 ALERT_EVENTS = ("reverted", "revert_failed", "apply_interrupted", "group_down", "schedule_failed", "change_not_applied",
                 "probe_failed", "probe_not_started", "clash_api_silent", "vpn_down", "agent_stuck", "safe_mode", "fds_high",
                 "settings_failed", "server_down")
+# the event that ends an alert
+ALERT_ENDS = {"group_down": "group_recovered", "vpn_down": "vpn_up", "safe_mode": "safe_mode_off", "server_down": "server_up",
+              "agent_stuck": "agent_ok", "fds_high": "fds_ok"}
 OFFLINE_SECONDS = 300    # a router the manager cannot reach for this long is reported
 WAKE_GAP = 5             # seconds at least between two status calls woken by events
 LISTS_RESEND = 300       # s before this manager's copy of the IP lists is sent to a router again
@@ -95,6 +98,11 @@ def _utc() -> str:
 def _list(v) -> list:
     """A UCI option as a list: one value or a list."""
     return v if isinstance(v, list) else [v] if v else []
+
+
+def ends_alert(alert: str | None, etype: str, data: dict) -> bool:
+    """Is the alert over with this event? (A VPN switched off while it is down sends no vpn_up.)"""
+    return ALERT_ENDS.get(alert) == etype or (alert == "vpn_down" and etype == "vpn" and data.get("enabled") is False)
 
 
 def manager_minutes(router_minutes: int, utc_offset: str) -> int:
@@ -232,13 +240,18 @@ class Hub:
     def _start_router(self, row: dict) -> RouterRuntime:
         rt = RouterRuntime(row, self.key)
         self.routers[rt.id] = rt
-        ev = self.db.one(f"SELECT type, t FROM events WHERE router_id = ? AND type IN "
+        ev = self.db.one(f"SELECT id, type, t FROM events WHERE router_id = ? AND type IN "
                          f"({', '.join('?' * len(ALERT_EVENTS))}) ORDER BY id DESC LIMIT 1", rt.id, *ALERT_EVENTS)
-        rt.alert = ev
+        if ev and not any(ends_alert(ev["type"], e["type"], json.loads(e["data"])) for e in self.db.q(
+                "SELECT type, data FROM events WHERE router_id = ? AND id > ? AND type IN (?, 'vpn')",
+                rt.id, ev["id"], ALERT_ENDS.get(ev["type"]))):
+            rt.alert = {"type": ev["type"], "t": ev["t"]}
         rt.scheduled = self.db.scheduled(rt.id)
         rt.undone = self.db.get_setting(f"last_undone:{rt.id}")
         self.update_draft(rt)
         self.db.sync_sub_keys(rt.id, self.db.probe_settings(rt.id)["keys"])
+        if bad := self.db.get_setting(f"bad_servers:{rt.id}"):       # marks of before 1.71 had sid and spx in their keys
+            self.db.set_setting(f"bad_servers:{rt.id}", {podkop.server_key(k): v for k, v in bad.items()})
         try:
             self._lists_to_rules(rt.id)
             self._countries_to_rules(rt.id)
@@ -368,11 +381,12 @@ class Hub:
         if stuck and not rt.stuck_told:
             rt.stuck_told = True
             self._event(rt, "agent_stuck", {"seconds": beat})
-        elif not stuck and rt.stuck_told:
-            rt.stuck_told = False
-            if (rt.alert or {}).get("type") == "agent_stuck":
+        elif not stuck:
+            if (rt.alert or {}).get("type") == "agent_stuck":     # (also one from before this manager's start)
                 rt.alert = None
-            self._event(rt, "agent_ok", {})
+            if rt.stuck_told:
+                rt.stuck_told = False
+                self._event(rt, "agent_ok", {})
 
     def _check_fds(self, rt: RouterRuntime) -> None:
         """sing-box that runs out of file descriptors stops answering DNS for
@@ -386,11 +400,12 @@ class Hub:
         if share >= FDS_HIGH and not rt.fds_told:
             rt.fds_told = True
             self._event(rt, "fds_high", {"open": fds["open"], "limit": fds["limit"]})
-        elif share < FDS_OK and rt.fds_told:
-            rt.fds_told = False
+        elif share < FDS_OK:
             if (rt.alert or {}).get("type") == "fds_high":
                 rt.alert = None
-            self._event(rt, "fds_ok", {"open": fds["open"], "limit": fds["limit"]})
+            if rt.fds_told:
+                rt.fds_told = False
+                self._event(rt, "fds_ok", {"open": fds["open"], "limit": fds["limit"]})
 
     def _clear_heal_alert(self, rt: RouterRuntime) -> None:
         """A "group down" alert goes once the router has no group down (its
@@ -508,16 +523,10 @@ class Hub:
         self.db.add_event(rt.id, typ, dict(data, agent_time=m.get("t")))
         if typ in ALERT_EVENTS:
             rt.alert = {"type": typ, "t": time.time()}
+        elif rt.alert and ends_alert(rt.alert["type"], typ, data):
+            rt.alert = None
         if typ == "group_down":
             self._background(rt, self.heal(rt, data))
-        elif typ == "group_recovered" and (rt.alert or {}).get("type") == "group_down":
-            rt.alert = None
-        elif typ == "vpn_up" and (rt.alert or {}).get("type") == "vpn_down":
-            rt.alert = None
-        elif typ == "safe_mode_off" and (rt.alert or {}).get("type") == "safe_mode":
-            rt.alert = None
-        elif typ == "server_up" and (rt.alert or {}).get("type") == "server_down":
-            rt.alert = None
         elif typ == "apply_interrupted" and data.get("job"):
             # the router rebooted (or the agent was killed) during a change: its job is gone
             # with the RAM, this event says how it ended
@@ -1658,21 +1667,27 @@ class Hub:
         self.publish({"type": "event", "router_id": rt.id, "event": etype, "data": data, "t": time.time()})
 
     # --- notifications -----------------------------------------------------------------------
-    def _notify(self, rt: RouterRuntime, etype: str, data: dict) -> None:
+    def _notify(self, rt: RouterRuntime | None, etype: str, data: dict) -> None:
+        """rt None: about the manager itself."""
         settings = {**notify.DEFAULTS, **(self.db.get_setting("notify", {}) or {})}
         if not notify.configured(settings) or etype in (settings.get("off") or []):
             return
-        message = notify.text(rt.row.get("name") or rt.row["host"], etype, data)
+        message = notify.text(rt.row.get("name") or rt.row["host"] if rt else "podkop-manager", etype, data)
         if message:
-            self._background_task(self.send_notification(settings, message, {"router": rt.row["host"], "event": etype, "data": data},
-                                                         queue=True))
+            self._background_task(self.send_notification(settings, message, {**({"router": rt.row["host"]} if rt else {}),
+                                                                             "event": etype, "data": data}, queue=True))
 
     async def send_notification(self, settings: dict, message: str, payload: dict | None = None, tries: int = 4,
                                 queue: bool = False) -> list[str]:
         """Sent off the loop; a channel that failed (only that one) is tried
         again after 30 s, 2 min and 10 min: this server may reach the internet
         through the very router that is down. queue: then kept and sent when
-        the channel works again (with its time)."""
+        the channel works again (with its time), also when the manager stops
+        between two tries."""
+        def keep() -> None:
+            q = (self.db.get_setting("notify_queue") or [])[-99:]
+            self.db.set_setting("notify_queue", q + [{"t": time.time(), "message": message, "payload": payload,
+                                                      "channels": sorted(errors)}])
         silent = notify.quiet_now(settings)
         errors: dict[str, str] = {}
         only = None
@@ -1682,13 +1697,16 @@ class Hub:
                 break
             only = set(errors)
             log.info("notification not sent (%s), again in %s s", "; ".join(errors.values()), wait)
-            await asyncio.sleep(wait)
+            try:
+                await asyncio.sleep(wait)
+            except asyncio.CancelledError:
+                if queue:
+                    keep()
+                raise
         if errors:
             log.warning("notification not sent: %s", "; ".join(errors.values()))
             if queue:
-                q = (self.db.get_setting("notify_queue") or [])[-99:]
-                self.db.set_setting("notify_queue", q + [{"t": time.time(), "message": message, "payload": payload,
-                                                          "channels": sorted(errors)}])
+                keep()
         return list(errors.values())
 
     async def flush_notifications(self) -> None:
@@ -1755,7 +1773,7 @@ class Hub:
         nothing in their own works."""
         # never the servers of keys moved away from for their traffic limit
         if avoided := self._avoided_links(rid):
-            status = dict(status, rows=[r for r in status.get("rows") or [] if usage.norm(r.get("link") or "") not in avoided])
+            status = dict(status, rows=[r for r in status.get("rows") or [] if not usage.key_of(avoided, r.get("link") or "")])
         # nor bad servers (their real connections failed in bursts: bad_burst)
         if bad := self.bad_servers(rid):
             status = dict(status, rows=[r for r in status.get("rows") or [] if podkop.server_key(r.get("link") or "") not in bad])
@@ -1764,7 +1782,7 @@ class Hub:
         keys, rk = self.db.keys(rid), self.db.rule_keys(rid)
         subs, index = {k["id"] for k in keys}, usage.link_index(keys)
         ips = self.db.get_setting(f"entry_ips:{rid}", {}) or {}
-        rows = [dict(r, key=index.get(usage.norm(r.get("link") or "")),
+        rows = [dict(r, key=usage.key_of(index, r.get("link") or ""),
                      entry_ip=r.get("entry_ip") or ips.get(podkop.link_host(r.get("link") or "")))
                 for r in status.get("rows") or []]
         opts = self.db.get_setting(f"reliability:{rid}", reliability.DEFAULTS)
@@ -2037,10 +2055,11 @@ class Hub:
                            if podkop.link_protocol(x) in podkop.PROTOCOLS]}
                 for k in self.db.keys(rid)]
 
-    def key_rule_links(self, rid: int) -> dict:
+    def key_rule_links(self, rid: int, repeats: bool = False) -> dict:
         """{section: links} of the rules that take every server of their keys:
-        the keys' servers, then the rule's own servers, each once. Rules that
-        take links from the probe use their keys there instead."""
+        the keys' servers, then the rule's own servers, each once (repeats: as
+        often as they are listed). Rules that take links from the probe use
+        their keys there instead."""
         subs = {k["id"]: k["links"] for k in self.sub_links(rid)}
         probe, own = {r["section"] for r in self.db.auto_rules(rid)}, self.db.rule_links(rid)
         out = {}
@@ -2049,7 +2068,7 @@ class Hub:
                 continue
             seen, links = set(), []
             for x in [x for i in ids for x in subs.get(i, [])] + own.get(section, []):
-                if usage.norm(x) not in seen:
+                if repeats or usage.norm(x) not in seen:
                     seen.add(usage.norm(x))
                     links.append(x)
             out[section] = links
@@ -2073,16 +2092,23 @@ class Hub:
         new = json.loads(json.dumps(cur["config"]))
         secs = podkop.sections_by_name(new)
         synced = self.db.get_setting(f"keys_synced:{rt.id}") or {}
+        listed = self.key_rule_links(rt.id, repeats=True)
         changed = []
+
+        # without a REALITY link's sni, which a panel may pick anew at every read. Lists, not sets: a server
+        # more or less counts, also one that differs only by its sni
+        def servers(links: list) -> list:
+            return sorted(usage.norm(x, loose=True) for x in links)
         for name, links in wanted.items():
             o = (secs.get(name) or {}).get("options") or {}
             if (o.get("connection_type") or "proxy") != "proxy" or o.get("proxy_config_type") != "urltest":
                 continue
-            have, want = sorted({usage.norm(x) for x in _list(o.get("urltest_proxy_links"))}), sorted({usage.norm(x) for x in links})
-            if want != have and want != synced.get(name):
+            # (remembered with the repeats: whether two keys' links to one server look the same can differ at every read)
+            all_ = servers(listed[name])
+            if servers(links) != servers(_list(o.get("urltest_proxy_links"))) and all_ != synced.get(name):
                 o["urltest_proxy_links"] = links
                 changed.append(name)
-            synced[name] = want
+            synced[name] = all_
         if changed:
             rk, labels = self.db.rule_keys(rt.id), {k["id"]: k["label"] for k in self.sub_links(rt.id)}
             names = sorted({labels[i] for s in changed for i in rk.get(s, []) if i in labels})
@@ -2100,12 +2126,14 @@ class Hub:
                 self._event(rt, "keys_sync_failed", {"message": str(e)})
         self.db.set_setting(f"keys_synced:{rt.id}", synced)
 
-    def _avoided_links(self, rid: int) -> set:
+    def _avoided_links(self, rid: int) -> dict:
         """Links of the keys that passed their traffic threshold and are set to
-        move rules to other keys."""
-        now = time.time()
-        return {usage.norm(link) for k in self.db.keys(rid) if k["action"] == "avoid" and (k["acted_until"] or 0) > now
-                for link in (k["links"] if k["kind"] == "sub" else [k["url"]])}
+        move rules to other keys, as a part of usage.link_index."""
+        now, keys = time.time(), self.db.keys(rid)
+        ids = {k["id"] for k in keys if k["action"] == "avoid" and (k["acted_until"] or 0) > now}
+        # (these keys first: a link that another key has too is theirs)
+        index = usage.link_index(sorted(keys, key=lambda k: k["id"] not in ids))
+        return {link: kid for link, kid in index.items() if kid in ids}
 
     def probe_config(self, rid: int, cur: dict, status: dict, sections: set | None = None) -> dict:
         """The router's config with the probe's lists and the rules by country
@@ -2151,7 +2179,7 @@ class Hub:
         for cfg in self.db.applied_configs(rid):
             for link in links(cfg):
                 ident = link.split("#", 1)[0]
-                if ident not in have and usage.norm(link) not in avoided:
+                if ident not in have and not usage.key_of(avoided, link):
                     have.add(ident)
                     out.append(link)
                 if len(out) >= HEAL_LINKS:
@@ -2262,7 +2290,7 @@ class Hub:
                 n = total
             if n > 0 and k in where:
                 rule, link = where[k]
-                self.db.add_traffic(rt.id, hour, index.get(usage.norm(link), 0), rule, link, n)
+                self.db.add_traffic(rt.id, hour, usage.key_of(index, link) or 0, rule, link, n)
 
     def usage(self, rid: int) -> dict:
         now = time.time()
@@ -2284,7 +2312,7 @@ class Hub:
         st = self._probe_rows[rid][1]
         probe = {k["id"]: {"tested": 0, "good": 0, "flaky": 0, "bad": 0} for k in keys}
         for r in st.get("rows") or []:
-            if (kid := index.get(usage.norm(r.get("link") or ""))) in probe:
+            if (kid := usage.key_of(index, r.get("link") or "")) in probe:
                 v = r.get("verdict")
                 probe[kid]["tested"] += 1
                 probe[kid]["good" if v in ("GOOD", "OK") else "flaky" if v == "FLAKY" else "bad"] += 1
@@ -2292,7 +2320,7 @@ class Hub:
         rules: dict[int, list] = {k["id"]: [] for k in keys}
         if cfg:
             for section, link in podkop.tag_links(cfg["config"]).values():
-                kid = index.get(usage.norm(link))
+                kid = usage.key_of(index, link)
                 if kid in rules and section not in rules[kid]:
                     rules[kid].append(section)
         for k in keys:
@@ -2349,7 +2377,7 @@ class Hub:
             new = self.probe_config(rt.id, cur, status)
             avoided = self._avoided_links(rt.id)
             touched = set(self.db.get_setting(f"moved:{rt.id}") or []) | {
-                sec for sec, link in podkop.tag_links(cur["config"]).values() if usage.norm(link) in avoided}
+                sec for sec, link in podkop.tag_links(cur["config"]).values() if usage.key_of(avoided, link)}
             old = podkop.sections_by_name(cur["config"])
             secs = [sec if sec["name"] in touched else old[sec["name"]]
                     for sec in new["sections"] if sec["name"] in old or sec["name"] in touched]
@@ -2440,19 +2468,25 @@ class Hub:
 
     async def _backup_loop(self) -> None:
         """A copy of everything in the data folder once a day (backup.KEEP kept)."""
+        told = False        # "backup_failed" was sent: once, until a backup works again
         while True:
             try:
                 last = backup.saved(self.key)
                 if self.key.exists() and (not last or time.time() - last[0]["t"] >= BACKUP_SECONDS):
                     await asyncio.to_thread(backup.save, self.db, self.key)
-            except Exception:  # noqa: BLE001 - e.g. a full disk; try again in an hour
+                    told = False
+            except Exception as e:  # noqa: BLE001 - e.g. a full disk; try again in an hour
                 log.exception("daily backup")
+                if not told:
+                    told = True
+                    with contextlib.suppress(Exception):       # (the disk may be too full for the database as well)
+                        self._notify(None, "backup_failed", {"message": str(e)})
             await asyncio.sleep(3600)
 
     async def _pruner(self) -> None:
         while True:
             try:
-                self.db.prune()
+                self.db.prune(self.db.get_setting("log_days", 14))
             except Exception:  # noqa: BLE001 - e.g. a full disk; try again in an hour
                 log.exception("prune")
             await asyncio.sleep(3600)

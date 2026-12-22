@@ -1,5 +1,6 @@
 """The whole manager in one file (.tar.gz): the database (routers, keys,
-rules, saved configs, history) and the SSH keys the routers trust."""
+rules, saved configs, history; not the stored logs) and the SSH keys the
+routers trust."""
 
 from __future__ import annotations
 
@@ -7,6 +8,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import tarfile
 import tempfile
 import time
@@ -24,10 +26,22 @@ KEEP = 14                     # daily copies kept in the data folder
 SAVED_RE = re.compile(r"podkop-manager-\d{8}-\d{4}\.tar\.gz")
 
 
+def without_logs(dbfile: Path) -> None:
+    """The stored log lines name the sites people open; a restore does not need them."""
+    conn = sqlite3.connect(str(dbfile), isolation_level=None)
+    try:
+        for table in ("logs", "observations"):
+            conn.execute(f"DELETE FROM {table}")
+        conn.execute("VACUUM")       # deleted rows stay readable in the file's free pages until then
+    finally:
+        conn.close()
+
+
 def make(db: DB, key: Path) -> bytes:
     with tempfile.TemporaryDirectory(dir=key.parent) as tmp:
         dbfile = Path(tmp) / "manager.db"
         db.copy_to(dbfile)
+        without_logs(dbfile)
         meta = json.dumps({"format": "podkop-manager-backup", "version": 1, "manager": __version__,
                            "saved": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}).encode()
         out = io.BytesIO()

@@ -1,5 +1,7 @@
 // ui.js: part of podkop-manager's web interface (see app.js)
 
+import { S } from "./state.js";
+
 // --- helpers --------------------------------------------------------------------
 
 export function h(tag, props, ...kids) {
@@ -210,6 +212,16 @@ export function duration(s) {
   if (s < 60) return `${Math.round(s)} s`;
   if (s < 3600) return `${Math.round(s / 60)} min`;
   return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
+}
+
+// the manager's clock, by which it starts the probe and counts the days: minutes from UTC
+// (a manager too old to say: this browser's)
+export const serverOffset = () => (S.manager && S.manager.utc_offset !== undefined ? S.manager.utc_offset : -new Date().getTimezoneOffset());
+// ". Server time, UTC+3" after a time field's help, when that clock is not this browser's
+export function serverClock() {
+  const o = serverOffset(), m = Math.abs(o);
+  if (o === -new Date().getTimezoneOffset()) return "";
+  return `. Server time, UTC${o < 0 ? "-" : "+"}${Math.floor(m / 60)}${m % 60 ? `:${String(m % 60).padStart(2, "0")}` : ""}`;
 }
 
 // agent times are UTC like 2026-10-17T21:03:05Z
