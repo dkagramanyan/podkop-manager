@@ -151,6 +151,7 @@ def test_names_without_a_dns_answer():
     names, server = _problems([ONE.format(a), MORE.format(15, a), ONE.format(b), PAUSED, PAUSED])
     assert (names["kind"], names["title"], names["count"], names["names"]) == ("dns_name", "No DNS answer for 2 site names", 17, {a: 16, b: 1})
     assert (server["kind"], server["title"], server["count"]) == ("dns_server", "The DNS server and the provider's DNS did not answer", 2)
+    assert server["q"] in PAUSED and server["q"] in DOWN and server["q"] not in ONE + MORE
     assert _problems([ONE.format(a)])[0]["title"] == "No DNS answer for a.example.com"
     (p,) = _problems([ONE.format(a).replace("dns-server", "vpn_1-domain-resolver")])       # the VPN is up, its DNS server silent
     assert (p["kind"], p["rule"], p["page"]) == ("dns_name", "vpn_1", "rules")

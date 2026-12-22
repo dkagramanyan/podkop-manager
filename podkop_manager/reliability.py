@@ -305,7 +305,7 @@ def log_problems(rows: list[dict], config: dict, events: list[dict], now: float)
             detail = "A site does not open without a DNS answer." + (f" These are sites of rule {rule}." if rule else "")
             page = "rules" if rule else None
         elif kind == "dns_server":
-            rule, q = _resolver_rule(key[0]), f"server {key[0]}"
+            rule, q = _resolver_rule(key[0]), f"server {key[0]} "       # (a failed lookup has "server <name>:")
             title = ("The DNS server and the provider's DNS did not answer" if x["silent"]
                      else f"The DNS server{f' of rule {rule}' if rule else ''} did not answer")
             detail = "A site does not open without a DNS answer." if x["silent"] else ""
