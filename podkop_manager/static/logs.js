@@ -10,7 +10,7 @@ export const LOG_SOURCES = [["podkop", "podkop"], ["sing-box", "sing-box"], ["en
 export const LOG_LEVELS = { all: ["debug", "info", "warn", "error"], warn: ["warn", "error"], error: ["error"] };
 
 export async function viewLogs(main, id) {
-  // noise: failed reverse lookups devices ask by themselves (see _NOISE in podkop.py), hidden unless asked
+  // noise: lines where nothing is wrong (see _NOISE and _ROUTINE in podkop.py), hidden unless asked
   // from, to: a time range (datetime-local values) instead of the newest lines
   const f = { q: "", sources: new Set(), level: "all", noise: false, follow: true, buffer: null, from: "", to: "" };
   const secs = (v) => (v ? new Date(v).getTime() / 1000 : null);
@@ -35,9 +35,14 @@ export async function viewLogs(main, id) {
   const drawSummary = (d) => {
     const hour = (t) => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
     const worstOf = (hours) => Object.entries(hours).sort((a, b) => b[1] - a[1])[0];
-    put(summary, h("summary", {}, h("strong", {}, "Summary"), h("span", { class: "small muted" },
+    const names = Object.keys(d.dns_names);
+    const dns = (names.length ? `, no DNS answer for ${names.length} name${names.length > 1 ? "s" : ""} (${names.slice(0, 5).join(", ")}${names.length > 5 ? ", …" : ""})` : "")
+      + (d.dns_outages ? `, the DNS server itself failed ${d.dns_outages} times` : "");
+    const dnsTitle = names.length ? `Failed lookups (a burst is counted under its last name): ${names.map((x) => `${x} ${d.dns_names[x]}`).join(", ")}`
+      + (d.dns_provider_silent ? `. The provider's DNS did not answer either: ${d.dns_provider_silent} times` : "") : null;
+    put(summary, h("summary", {}, h("strong", {}, "Summary"), h("span", { class: "small muted", title: dnsTitle },
       ` ${f.from || f.to ? "of the time range" : "of the last 24 hours"}: ${d.servers.reduce((n, x) => n + x.failures, 0)} server failures`
-      + `${d.worst_hour ? `, most at ${hour(d.worst_hour.t)} (${d.worst_hour.failures})` : ""}, DNS did not answer ${d.dns_timeouts} times`)),
+      + `${d.worst_hour ? `, most at ${hour(d.worst_hour.t)} (${d.worst_hour.failures})` : ""}${dns}`)),
     d.servers.length ? h("table", { style: "margin-top: 10px" },
       h("thead", {}, h("tr", {}, ["Server", "Failures", "Of them UDP", "Worst hour"].map((x) => h("th", {}, x)))),
       h("tbody", {}, d.servers.map((x) => {
@@ -68,17 +73,26 @@ export async function viewLogs(main, id) {
   const stamp = (r) => {
     if (!r.t) return r.time || "";
     const d = new Date(r.t * 1000);
-    return d.toDateString() === today ? (r.time || clock(r.t)) : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${r.time || clock(r.t)}`;
+    return d.toDateString() === today ? clock(r.t) : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${clock(r.t)}`;
   };
-  // (warnings keep their numbers: "switched from main-4-out to main-1-out" and back are two lines)
+  // the router's own time of a line, when its clock or time zone is another one
+  const routerTime = (r) => {
+    if (!r.t || !r.time) return null;
+    const d = new Date(r.t * 1000), [hh, mm, ss] = r.time.split(":").map(Number);
+    const off = Math.abs((d.getHours() - hh) * 3600 + (d.getMinutes() - mm) * 60 + d.getSeconds() - ss);
+    return Math.min(off, 86400 - off) > 60 ? `the router's clock: ${r.time}` : null;
+  };
+  // (warnings keep their numbers: "switched from main-4-out to main-1-out" and back are two lines;
+  // errors keep those of the server and the destination)
   const key = (r) => {
     const m = String(r.msg || "").replace(/^\[\d+ [\d.]+m?s\] /, "");
-    return `${r.source}|${r.level}|${r.level === "warn" ? m : m.replace(/\d+/g, "#")}`;
+    const keep = r.level === "error" ? /(outbound\/[^\s[]+\[[^\]]*\]|(?:connection to |destination=|outbound=)\S+)|\d+/g : /()\d+/g;
+    return `${r.source}|${r.level}|${r.level === "warn" ? m : m.replace(keep, (x, kept) => kept || "#")}`;
   };
   const lineEl = (g) => {
     const r = g.last;
     const el = h("div", { class: `logline ${r.level === "error" || r.level === "warn" ? r.level : ""}` },
-      h("span", { title: g.n > 1 ? `first ${stamp(g.first)}, last ${stamp(r)}` : null }, stamp(r)),
+      h("span", { title: [g.n > 1 ? `first ${stamp(g.first)}, last ${stamp(r)}` : null, routerTime(r)].filter(Boolean).join("; ") || null }, stamp(r)),
       h("span", {}, r.source || "–"), h("span", {}, r.level),
       h("span", {}, g.n > 1 ? h("span", { class: "pill", style: "margin-right: 8px", title: `${g.n} lines like this one in a row, since ${stamp(g.first)}` }, `×${g.n}`) : null, r.msg));
     el.group = g;
@@ -110,13 +124,14 @@ export async function viewLogs(main, id) {
     return qs;
   };
   let asked = 0;
+  let cut = false;              // the oldest 5000 lines from a start on: newer ones do not follow the last of them
   const load = async () => {
     const mine = ++asked;       // a slower, older answer must not replace a newer one
     const qs = query();
     qs.set("limit", f.from || f.to ? "5000" : "1000");
     try {
       const rows = await api("GET", `/api/routers/${id}/logs?${qs}`);
-      if (mine === asked) fill(rows);
+      if (mine === asked) { cut = !!f.from && !f.to && rows.length === 5000; fill(rows); }
     } catch (e) { if (mine === asked) toast(e.message, true); }
   };
 
@@ -145,7 +160,7 @@ export async function viewLogs(main, id) {
         } }, label))),
     seg([["all", "All"], ["warn", "Warnings"], ["error", "Errors"]], f.level, (v) => { f.level = v; drawTools(); load(); },
       { label: "Level", disabled: !!f.buffer }),
-    // a time range of the stored lines (this server's clock)
+    // a time range of the stored lines (the browser's clock, like the times of the lines)
     h("span", { class: "row", style: "gap: 6px" },
       h("label", { for: "log-from", class: "xs muted" }, "From"),
       h("input", { type: "datetime-local", class: "input", id: "log-from", value: f.from, disabled: !!f.buffer, style: "width: auto",
@@ -154,7 +169,7 @@ export async function viewLogs(main, id) {
       h("input", { type: "datetime-local", class: "input", id: "log-to", value: f.to, disabled: !!f.buffer, style: "width: auto",
         onchange: (e) => { f.to = e.target.value; drawAll(); load(); loadSummary(); } }),
       f.from || f.to ? h("button", { type: "button", class: "link-btn", onclick: () => { f.from = f.to = ""; drawAll(); load(); loadSummary(); } }, "Newest") : null),
-    h("label", { class: "check inline", title: "Failed reverse lookups (in-addr.arpa) that devices ask by themselves, and errors of a VPN rule while its tunnel is down: nothing else breaks" },
+    h("label", { class: "check inline", title: "Lines where nothing is wrong: failed reverse lookups (in-addr.arpa) that devices ask by themselves, errors of a VPN rule while its tunnel is down, and the routine of the hourly list update, the strict guard and the VPN's start and stop. Download leaves them out too, unless this is on" },
       h("input", { type: "checkbox", checked: f.noise, disabled: !!f.buffer, onchange: (e) => { f.noise = e.target.checked; load(); } }),
       "Show unimportant lines"),
     h("div", { class: "row", style: "margin-left: auto; gap: 12px" },
@@ -162,7 +177,7 @@ export async function viewLogs(main, id) {
         f.follow = e.target.checked; drawFoot(); if (f.follow) toBottom();
       } }), "Follow live"),
       h("a", { class: "btn sm", href: `/api/routers/${id}/logs.txt?${query()}`, download: "",
-        onclick: (e) => { e.currentTarget.href = `/api/routers/${id}/logs.txt?${query()}`; }, title: "The stored lines these filters show (and the time range), up to 20000, as a text file" },
+        onclick: (e) => { e.currentTarget.href = `/api/routers/${id}/logs.txt?${query()}`; }, title: "The stored lines these filters show (and the time range), up to 20000, as a text file; its first line has the router's name and address" },
         "Download"),
       h("button", { type: "button", class: "btn sm", onclick: async (e) => {
         const b = e.currentTarget; b.disabled = true;
@@ -179,7 +194,7 @@ export async function viewLogs(main, id) {
   await load();
   S.view = {
     onLog: (m) => {
-      if (m.router_id !== id || f.buffer || f.to || !matches(m)) return;
+      if (m.router_id !== id || f.buffer || f.to || cut || !matches(m)) return;
       if (lines.firstChild && lines.firstChild.classList.contains("empty")) lines.firstChild.remove();
       const last = lines.lastChild && lines.lastChild.group;
       if (last && last.key === key(m)) {          // the same message again: its row counts it

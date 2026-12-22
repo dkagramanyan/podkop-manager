@@ -83,7 +83,7 @@ def test_parse_log_sources_and_levels():
     # sing-box writes to stderr, so daemon.err alone is not an error
     p = podkop.parse_log("Sat Oct 18 16:08:03 2026 daemon.err podkop[1]: Connecting to 198.18.0.4:443")
     assert (p["source"], p["level"]) == ("podkop", "info")              # wget's progress, not an error
-    p = podkop.parse_log("Sat Oct 18 09:13:00 2026 cron.err crond[1]: USER root pid 17803 cmd /usr/bin/podkop list_update")
+    p = podkop.parse_log("Sat Oct 18 09:13:00 2026 cron.err crond[1]: USER root pid 17803 cmd /usr/bin/podkop restart")
     assert p["level"] == "info"
     p = podkop.parse_log("Sat Oct 18 09:13:00 2026 cron.err crond[1]: can't open crontab")
     assert p["level"] == "error"

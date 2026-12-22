@@ -39,13 +39,15 @@ def classify(message: str, code: int = 0) -> str | None:
     s = message.lower()
     if "fetch rule-set" in s:        # sing-box could not download a community or remote list: it stays stale
         return "lists"
+    if "falls back to provider dns when it fails" in s or "no provider dns fallback for server" in s:
+        return None                  # the engine's notes about its settings at each start
     if code in (401, 403, 429) or re.search(r"(?:status code|http[/\d.]*|http status)\s*[:=]?\s*(401|403|429)\b", s):
         return "access"
     if "dns:" in s or "could not resolve" in s or "enotfound" in s:
         return "dns"
     if any(x in s for x in ("timeout", "timed out", "deadline exceeded", "connection reset",
                             "connection refused", "connection lost", "stream aborted", "download stopped",
-                            "protocol error", "tls:", "100% packet loss", ": eof")):
+                            "protocol error", "tls:", "tls error: tls ", "100% packet loss", ": eof")):
         return "transport"
     return None
 
@@ -204,17 +206,21 @@ def rank(row: dict, profile: str) -> tuple:
 
 def log_summary(rows: list[dict], names: dict, switches: dict, hour: int = 3600) -> dict:
     """What a stretch of stored log lines says, as counts: each server's
-    failures (all, UDP of them, per hour), DNS timeouts and the hour with the
-    most failures. rows: stored lines {t, line}; names: tag -> server name;
+    failures (all, UDP of them, per hour), the names that got no DNS answer,
+    how often the DNS server itself failed and the hour with the most
+    failures. rows: stored lines {t, line}; names: tag -> server name;
     switches: rule -> times podkop's URLTest moved it."""
     from . import podkop       # (podkop imports this module)
-    servers, dns, hours = {}, {}, {}
+    servers, dns_names, hours = {}, {}, {}
+    dns_outages = provider_silent = 0
     for r in rows:
         line = r["line"]
-        if "provider DNS does not answer" in line or "dns: exchange" in line and "timeout" in line:
-            h = int(r["t"] // hour * hour)
-            dns[h] = dns.get(h, 0) + 1
+        # (the engine logs a burst of failed lookups as "15 more exchanges failed", with its last name)
+        if "dns: " in line and (q := re.search(r"(?:(\d+) more )?exchanges? failed .*?for (\S+)\. IN", line)):
+            dns_names[q[2]] = dns_names.get(q[2], 0) + int(q[1] or 1)
             continue
+        dns_outages += bool(re.search(r"dns: server \S+ failed \d+ times in a row", line))
+        provider_silent += "provider DNS does not answer" in line      # its fallback pauses for a minute
         obs = log_observation(line)
         if not obs or obs["kind"] != "transport" or not podkop.SERVER_TAG.fullmatch(obs["scope"]):
             continue
@@ -228,5 +234,6 @@ def log_summary(rows: list[dict], names: dict, switches: dict, hour: int = 3600)
     worst = max(hours.items(), key=lambda x: x[1]) if hours else None
     return {"servers": sorted(servers.values(), key=lambda x: -x["failures"]),
             "switches": dict(sorted(switches.items(), key=lambda x: -x[1])),
-            "dns_timeouts": sum(dns.values()), "dns_hours": dns,
+            "dns_names": dict(sorted(dns_names.items(), key=lambda x: -x[1])),
+            "dns_outages": dns_outages, "dns_provider_silent": provider_silent,
             "worst_hour": {"t": worst[0], "failures": worst[1]} if worst else None}

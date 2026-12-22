@@ -494,7 +494,8 @@ class Hub:
             line = rt.request_logs.enrich(line)
             p = podkop.parse_log(line)
             self.db.add_log(rt.id, line, p["source"], p["level"])
-            if p["level"] != "noise" and (observation := reliability.log_observation(line)):
+            # (an info line is no failure, whatever words it has: "TLS: Initial packet from …")
+            if p["level"] in ("warn", "error") and (observation := reliability.log_observation(line)):
                 self.observe(rt, "router", observation)
                 self._server_error(rt, observation)
                 self._urltest_switch(rt, observation)
