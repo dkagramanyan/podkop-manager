@@ -6,6 +6,7 @@ import { viewHistory } from "./history.js";
 import { viewLogs } from "./logs.js";
 import { viewOverview } from "./overview.js";
 import { viewReliability } from "./reliability.js";
+import { viewLoad } from "./routerload.js";
 import { viewRules } from "./rules.js";
 import { viewSettings } from "./settings.js";
 import { S } from "./state.js";
@@ -70,6 +71,7 @@ export const SECTIONS = {
   devices: { title: "Devices", view: (m, id) => viewDevices(m, id) },
   reliability: { title: "Connection health", view: (m, id) => viewReliability(m, id) },
   vpn: { title: "VPN", view: (m, id) => viewVpn(m, id) },
+  load: { title: "Router load", view: (m, id) => viewLoad(m, id) },
   logs: { title: "Logs", view: (m, id) => viewLogs(m, id) },
   history: { title: "History", view: (m, id) => viewHistory(m, id) },
 };
@@ -184,6 +186,7 @@ export function drawSide() {
       h("a", { href: `#/r/${rt.id}/configs`, class: "sub", "aria-current": cur("configs") }, "Configs"),
       link("reliability", "Connection health", "probe"),
       link("vpn", "VPN", "shield"),
+      link("load", "Router load", "load"),
       link("logs", "Logs", "logs"),
       link("history", "History", "history")) : null,
     h("div", { class: "nav nav-bottom" },

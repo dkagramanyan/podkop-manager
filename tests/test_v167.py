@@ -97,7 +97,7 @@ def test_no_jq_regex_in_server_switch():
 def test_agent_lists_server_hold():
     from test_sites import AGENT
     text = AGENT.read_text()
-    assert text.count('"site-check","server-switch","server-hold","lists"]') == 2
+    assert text.count('"site-check","server-switch","server-hold","lists","load"]') == 2
     import re
     v = tuple(map(int, re.search(r'AGENT_VERSION="(\d+)\.(\d+)\.(\d+)"', text).groups()))
     assert v >= (0, 36, 0)

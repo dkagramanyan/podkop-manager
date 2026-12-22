@@ -20,7 +20,7 @@ from podkop_manager.web import create_app
 playwright = pytest.importorskip("playwright.sync_api")
 ROOT = Path(__file__).resolve().parents[1]
 PAGES = ["#/settings", "#/r/1", "#/r/1/usage", "#/r/1/rules", "#/r/1/global", "#/r/1/configs", "#/r/1/devices",
-         "#/r/1/reliability", "#/r/1/vpn", "#/r/1/logs", "#/r/1/history"]
+         "#/r/1/reliability", "#/r/1/vpn", "#/r/1/load", "#/r/1/logs", "#/r/1/history"]
 
 
 class OfflineAgent:
@@ -831,6 +831,104 @@ def test_hold_switch_overlap_warnings_switch_counts_and_collapsed_log_lines(tmp_
             with page.expect_download() as d:
                 page.click("a:has-text('Download')")
             assert Path(d.value.path()).read_text().count("\n") == 6
+            assert errors == [], errors
+            browser.close()
+    finally:
+        srv.should_exit = True
+        t.join(timeout=10)
+
+
+def test_router_load_page_draws_its_charts(tmp_path):
+    import math
+    import os
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    class LoadAgent(OnlineAgent):
+        async def call(self, name, *args, payload=None, **kwargs):
+            if name == "load":
+                raise AgentError("busy", "not in this test")
+            r = await super().call(name, *args, payload=payload, **kwargs)
+            if name == "status":
+                r["agent"]["capabilities"].append("load")
+                r["safe_mode"] = None
+            return r
+
+    class LoadHub(Hub):
+        def _start_router(self, row):
+            rt = super()._start_router(row)
+            rt.agent = LoadAgent()
+            rt.load_last = {"model": "Test router", "cpu": [[0]] * 5}
+            return rt
+
+    db = DB(tmp_path / "m.db")
+    db.add_router("home", "192.0.2.1", 22, "ssh-ed25519 AAAA host")
+    now = time.time()
+    for i in range(1440):
+        busy = 12 + 8 * math.sin(i / 90) + (70 if i % 400 in (200, 201, 202) else 0)
+        if 600 < i < 660:
+            continue                # the router was away: the lines break
+        db.add_load(1, now - 60 * (1439 - i), {
+            "seconds": 60, "cpu": busy, "core": min(100, busy * 1.6), "softirq": busy / 4, "singbox_cpu": busy / 2, "load1": busy / 25,
+            "mem_total": 488, "mem_used": 210 + i / 40, "singbox_mem": 70 + i / 60, "wan_down": busy * 3, "wan_up": busy / 2, "vpn_down": None,
+            "vpn_up": None, "connections": int(300 + busy * 5), "temp": 55 + busy / 10, "flash_free": 48.5, "tmp_used": 9,
+            "top": json.dumps([["sing-box", round(busy / 2, 1)], ["ksoftirqd/0", 2.1], ["<b>odd</b>", 1]])})
+    hub = LoadHub(db, tmp_path / "id_ed25519", ROOT)
+    app = create_app(db, hub, "ssh-ed25519 AAAA test", "secret-pass")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    t = threading.Thread(target=lambda: asyncio.run(srv.serve()), daemon=True)
+    t.start()
+    for _ in range(100):
+        if srv.started:
+            break
+        time.sleep(0.05)
+    base, shots = f"http://127.0.0.1:{port}", Path(os.environ.get("SHOTS") or tmp_path)
+    try:
+        with sync_playwright() as p:
+            try:
+                browser = p.chromium.launch()
+            except Exception as e:  # noqa: BLE001
+                pytest.skip(f"no Chromium for Playwright: {str(e).splitlines()[0]}")
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            errors = []
+            page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+            page.goto(f"{base}/login")
+            page.fill("#user", "admin")
+            page.fill("#pw", "secret-pass")
+            page.click("button[type=submit]")
+            page.wait_for_selector("#side a")
+            page.goto(f"{base}/#/r/1/load")
+            page.wait_for_selector(".lchart svg")
+            assert page.locator(".load-grid > section").count() == 6        # no VPN here: no chart for it
+            assert page.locator("td >> text=<b>odd</b>").count() == 1       # program names are text, not HTML
+            page.locator(".lchart svg").first.hover()
+            assert "all cores" in page.locator(".lchart .tip").first.inner_text()
+            page.screenshot(path=str(shots / "load-light.png"), full_page=True)
+            page.click("[aria-label='Time range'] >> text=1 h")
+            page.wait_for_function("document.querySelector(\".seg button[aria-pressed=true]\").textContent === '1 h'")
+            page.click("summary >> text=Numbers")
+            page.wait_for_selector("details table tbody tr")
+            hub.publish({"type": "load", "router_id": 1})                   # a new sample: the open table stays
+            page.wait_for_timeout(500)
+            assert page.locator("details[open] table").count() == 1
+            page.select_option("#load-every", "10")
+            page.wait_for_selector("text=Load recording saved")
+            assert db.get_setting("load:1") == {"interval": 10}
+            page.emulate_media(color_scheme="dark")
+            page.goto(f"{base}/#/r/1")
+            page.goto(f"{base}/#/r/1/load")
+            page.wait_for_selector(".lchart svg")
+            page.wait_for_timeout(600)
+            page.screenshot(path=str(shots / "load-dark.png"), full_page=True)
+            page.set_viewport_size({"width": 390, "height": 800})
+            page.wait_for_timeout(300)
+            wide = page.evaluate("""[...document.querySelectorAll('#main *')].filter((e) => e.getBoundingClientRect().right > innerWidth + 1)
+                .map((e) => `${e.tagName}.${e.className.baseVal ?? e.className} ${Math.round(e.getBoundingClientRect().right)}`)""")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), wide[:8]
+            page.screenshot(path=str(shots / "load-phone.png"), full_page=True)
             assert errors == [], errors
             browser.close()
     finally:

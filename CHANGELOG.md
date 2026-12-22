@@ -3,6 +3,23 @@
 Versions are podkop-probe's (`probe.sh`); a release also carries
 podkop-agent and podkop-manager.
 
+## 1.70.0 — 2026-12-22
+
+The router's load over time (agent 0.39.0, manager 0.57.0). Update the
+manager, then **Update agent** on each router.
+
+- **Router load**, a new page: CPU (all cores and the busiest one), what uses
+  it (sing-box, network packets, the five busiest programs), memory, the
+  internet line's and the VPN's traffic, open connections, temperature and
+  free flash, for the last hour to 14 days. It also says how long the CPU was
+  full, which is when a faster router would help.
+- A sample every minute by default (10 s, 30 s, 5 min or off, per router).
+  The agent's new `load` only reads counters; the manager works out the
+  average between two readings, so a short peak counts too, and nothing is
+  stored on the router. Kept for 14 days in the manager's database.
+- **Download CSV**: every sample of the time range, for a closer look. It
+  holds numbers and program names, no addresses or sites.
+
 ## 1.69.0 — 2026-12-19
 
 podkop's IP lists and in-place reloads, from openwrt-main's log of

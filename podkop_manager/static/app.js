@@ -54,6 +54,7 @@ export function connect() {
     } else if (m.type === "log") v.onLog && v.onLog(m);
     else if (m.type === "probe") v.onProbe && v.onProbe(m);
     else if (m.type === "usage") v.onUsage && v.onUsage(m);
+    else if (m.type === "load") v.onLoad && v.onLoad(m);
     else if (m.type === "reliability") v.onReliability && v.onReliability(m);
     else if (m.type === "upgrade") {
       const fn = S.upgradeWatch.get(m.router_id);

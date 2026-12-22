@@ -20,7 +20,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import backup, configs, notify, podkop, usage, reliability, sites
+from . import backup, configs, notify, podkop, usage, reliability, routerload, sites
 from .agent import AGENT_FILES, Agent, AgentError, check_forward, connection_support, require_connection_support
 from .db import DB
 
@@ -167,6 +167,8 @@ class RouterRuntime:
         self.lists_busy = False                     # the IP lists' copy is being read or sent (1.69)
         self.lists_sent = 0.0                       # when this manager's copy was last sent
         self.lists_copy: dict | None = None         # this manager's copy: {t, key, count}
+        self.load_last: dict | None = None          # the router's counters at the last load sample (1.70)
+        self.load_wake = asyncio.Event()            # its interval changed: sample now
 
     def snapshot(self) -> dict:
         return {"id": self.id, "name": self.row["name"], "host": self.row["host"], "port": self.row["port"],
@@ -244,7 +246,7 @@ class Hub:
             log.warning("router %s: old probe settings not converted: %s", rt.id, e)
         rt.tasks = [asyncio.create_task(self._poll_loop(rt)), asyncio.create_task(self._watch_loop(rt)),
                     asyncio.create_task(self._usage_loop(rt)), asyncio.create_task(self._connection_loop(rt)),
-                    asyncio.create_task(self._site_loop(rt))]
+                    asyncio.create_task(self._site_loop(rt)), asyncio.create_task(self._load_loop(rt))]
         return rt
 
     async def _stop_router(self, rid: int) -> None:
@@ -588,6 +590,29 @@ class Hub:
             with contextlib.suppress(asyncio.TimeoutError):
                 # (no result yet, e.g. the router's status not read: soon again)
                 await asyncio.wait_for(rt.site_wake.wait(), opts["interval"] if rt.sites.get("t") else min(15, opts["interval"]))
+
+    async def _load_loop(self, rt: RouterRuntime) -> None:
+        """The router's CPU, memory and traffic, a sample every N seconds (Router load)."""
+        while True:
+            interval = self.db.get_setting(f"load:{rt.id}", routerload.DEFAULTS)["interval"]
+            try:
+                if interval and rt.online and "load" in (((rt.status or {}).get("agent") or {}).get("capabilities") or []):
+                    await self.read_load(rt, interval)
+            except AgentError as e:
+                log.info("load %s: %s", rt.row["host"], e.message)
+            except Exception:  # noqa: BLE001 - keep sampling whatever happens
+                log.exception("load %s", rt.row["host"])
+            rt.load_wake.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                # (no counters yet, e.g. the router's status not read: soon again)
+                await asyncio.wait_for(rt.load_wake.wait(), (interval or 3600) if rt.load_last or not interval else min(15, interval))
+
+    async def read_load(self, rt: RouterRuntime, interval: int) -> None:
+        cur = await rt.agent.call("load", timeout=20)
+        row, rt.load_last = routerload.sample(rt.load_last, cur, interval), cur
+        if row:
+            self.db.add_load(rt.id, time.time(), row)
+            self.publish({"type": "load", "router_id": rt.id})
 
     async def check_sites(self, rt: RouterRuntime, opts: dict) -> None:
         if "site-check" not in ((rt.status.get("agent") or {}).get("capabilities") or []):
