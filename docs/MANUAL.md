@@ -117,13 +117,17 @@ that already runs there are taken into **Keys and usage** and the rules.
   URLTest rule's sites opens twice in a row, or its server times out 3 times
   in 5 minutes in sing-box's log, the rule moves to the fastest of its
   servers that opens the site, for 30 minutes (RAM only; pinned rules are
-  left alone; **Back to automatic** on Overview ends it).
+  left alone; **Back to automatic** on Overview ends it). A segment that
+  sends through another rule's servers counts for that rule. A failing rule
+  that cannot be moved (e.g. it has one server) is in the events, at most
+  once an hour. Nothing is moved in safe mode.
 - **Restart podkop when a rule's sites stay shut** (on by default, same
   card, manager 0.56): when a rule's sites do not open for 10 minutes (5 to
   30) while another rule's do, podkop is restarted. Only for rules seen
   working since the manager started; not for pinned or VPN rules or rules
   self-heal has down; at most once an hour; a rule a restart did not bring
-  back does not ask again until its sites open.
+  back does not ask again until its sites open. A router busy with an apply
+  is asked again after 5 minutes.
 - **podkop's IP lists** (**Connection health → Protection and settings**,
   agent 0.38): podkop downloads its community subnet lists from GitHub at
   every start and every hour, and a start empties them. The router keeps a
@@ -140,7 +144,8 @@ that already runs there are taken into **Keys and usage** and the rules.
   **Connection health → Server switches** counts them per rule.
 - **Servers kept out** (**Keys and usage**): a server whose real
   connections fail in bursts twice in a day is left out of the nightly pick
-  and of moves for 7 days; **Forgive** takes it back at once.
+  and of moves for 7 days; **Forgive** takes it back at once. When 3 or more
+  servers fail within 5 minutes, the line is at fault and none is marked.
 - **Router load** (agent 0.39): the router's CPU, memory, traffic,
   connections, temperature and free flash over the last hour to 14 days, a
   sample every minute (**Record**: 10 s to 5 min, or off). A sample is the

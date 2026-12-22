@@ -368,6 +368,11 @@ def tag_links(config: dict) -> dict:
 SERVER_TAG = re.compile(r"\w+-(?:fallback-)?\d+-out")
 
 
+def tag_rule(tag: str) -> str:
+    """The rule a server's tag belongs to ("" for any other tag); a rule's name has no dash."""
+    return tag.split("-", 1)[0] if SERVER_TAG.fullmatch(tag) else ""
+
+
 def server_key(link: str) -> str:
     """One server, however its link is written: without its name (#...) and
     without the fingerprint the manager may change (fix_fingerprint)."""

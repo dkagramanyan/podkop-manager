@@ -461,11 +461,12 @@ def test_the_restart_is_logged_and_a_failure_too(tmp_path):
         assert rt.agent.calls == [(("service", "restart"), None)]
 
         async def refuse(*a, **k):
-            raise AgentError("busy", "an apply is running")
+            raise AgentError("timeout", "no answer in 90 s")
         rt.agent.call = refuse
         await hub.restart_for_sites(rt, ["meta"], 10)
     asyncio.run(go())
-    assert [e[0] for e in hub.events] == ["podkop_restart_sites", "podkop_restart_sites", "podkop_restart_failed"]
+    # (1.71: "podkop restarted" is said only once the router took it; "busy" is tried again, see test_v171_failover.py)
+    assert [e[0] for e in hub.events] == ["podkop_restart_sites", "podkop_restart_failed"]
 
 
 def test_restart_settings_are_checked():
