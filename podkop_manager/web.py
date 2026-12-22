@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, backup, configs, podkop, reliability, notify, report, sites, usage
+from . import __version__, backup, configs, podkop, reliability, notify, report, routerload, sites, usage
 from .agent import (AgentError, connection_support, forward_line, install_command, pair,
                     parse_pairing, release_tag, require_connection_support, upgrade_command)
 from .db import DB
@@ -477,6 +477,43 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
     def needs(rt, capability: str, version: str) -> None:
         if capability not in (((rt.status or {}).get("agent") or {}).get("capabilities") or []):
             raise HTTPException(409, f"this router's agent is too old for it: update it first (Settings → Update agent, agent {version} or newer)")
+
+    def load_since(hours: int) -> float:
+        if hours not in routerload.HOURS:
+            raise HTTPException(400, f"hours must be one of {', '.join(map(str, routerload.HOURS))}")
+        return time.time() - hours * 3600
+
+    @app.get("/api/routers/{rid}/load", dependencies=[api])
+    async def router_load(rid: int, hours: int = 24):
+        """The stored load of the last hours: chart points (the highest value in each step), averages and peaks (agent 0.39)."""
+        rt = router_or_404(rid)
+        since = load_since(hours)
+        opts = db.get_setting(f"load:{rid}", routerload.DEFAULTS)
+        step = routerload.step(hours, opts["interval"])
+        last = rt.load_last or {}
+        return {"supported": "load" in (((rt.status or {}).get("agent") or {}).get("capabilities") or []),
+                "settings": opts, "since": since, "until": time.time(), "step": step, "points": db.load_points(rid, since, step),
+                "summary": db.load_summary(rid, since), "model": last.get("model") or "", "cores": max(0, len(last.get("cpu") or []) - 1)}
+
+    @app.put("/api/routers/{rid}/load", dependencies=[api])
+    async def router_load_set(rid: int, body: dict):
+        rt = router_or_404(rid)
+        try:
+            opts = routerload.settings(body)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        db.set_setting(f"load:{rid}", opts)
+        rt.load_wake.set()
+        return opts
+
+    @app.get("/api/routers/{rid}/load.csv", dependencies=[api])
+    async def router_load_csv(rid: int, hours: int = 24):
+        """Every stored sample as a table: numbers and program names only, no addresses or sites."""
+        rt = router_or_404(rid)
+        rows = db.load_rows(rid, load_since(hours))
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", f"router-load-{rt.row['name']}-{time.strftime('%Y-%m-%d-%H%M')}.csv")
+        return Response(await asyncio.to_thread(routerload.to_csv, rows), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     @app.get("/api/routers/{rid}/devices", dependencies=[api])
     async def devices(rid: int):

@@ -12,7 +12,7 @@
 # $SSH_ORIGINAL_COMMAND, requests come as JSON on stdin, answers go as JSON to
 # stdout: {"v":1,"ok":true,"data":...} or {"v":1,"ok":false,"error":{...}}.
 
-AGENT_VERSION="0.38.0"
+AGENT_VERSION="0.39.0"
 PROTO=1
 ETC=/etc/podkop-agent
 RUN=/tmp/podkop-agent
@@ -36,9 +36,9 @@ reply() { printf '{"v":%s,"ok":true,"data":%s}\n' "$PROTO" "${1:-null}"; exit 0;
 
 capabilities() {
   if command -v cmd_diagnostics >/dev/null 2>&1 && command -v cmd_eligibility >/dev/null 2>&1; then
-    if command -v heal_check >/dev/null 2>&1; then printf '["diagnostics","eligibility","heal","strict","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch","server-hold","lists"]'
-    else printf '["diagnostics","eligibility","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch","server-hold","lists"]'; fi
-  else printf '["resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","lists"]'; fi
+    if command -v heal_check >/dev/null 2>&1; then printf '["diagnostics","eligibility","heal","strict","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch","server-hold","lists","load"]'
+    else printf '["diagnostics","eligibility","resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","server-switch","server-hold","lists","load"]'; fi
+  else printf '["resolve","upgrade","ipv6","vpn","safe","dns","sections","devices","route","server-watch","site-check","lists","load"]'; fi
 }
 
 # fail <code> <message> [details json]
@@ -2638,6 +2638,56 @@ cmd_traffic() {
   reply "$(jq -c '{since, servers, links: (.links // {})}' "$RUN/traffic/state.json" 2>/dev/null || echo '{"since":"","servers":{},"links":{}}')"
 }
 
+# load: the router's counters as they stand now: CPU ticks (all cores, then
+# each), memory, bytes of the internet line and the VPN, each program's CPU
+# ticks. The manager works out what happened between two answers; nothing is
+# written here. One awk and no jq: it runs up to every 10 s. Numbers pass
+# through as text, BusyBox's awk would cut the large ones.
+cmd_load() {
+  _ldw=$(awk '$2 == "00000000" && $8 == "00000000" && (d == "" || $7 + 0 < m) { d = $1; m = $7 + 0 } END { print d }' /proc/net/route)
+  _ldf=/overlay; [ -d "$_ldf" ] || _ldf=/
+  reply "$({
+    echo "@model $(cat /tmp/sysinfo/model 2>/dev/null)"
+    sed 's/^/@up /' /proc/uptime
+    sed 's/^/@load /' /proc/loadavg
+    sed -n 's/^cpu/@cpu cpu/p' /proc/stat
+    sed -n 's/^Mem\(Total\|Available\): */@mem \1 /p' /proc/meminfo
+    sed -n 's/^ *\([^ :]*\): */@net \1 /p' /proc/net/dev
+    echo "@conn $(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)"
+    for _ldt in /sys/class/thermal/thermal_zone*/temp; do echo "@temp $(cat "$_ldt" 2>/dev/null)"; done
+    df -k "$_ldf" /tmp 2>/dev/null | sed 's/^/@df /'
+    cat /proc/[0-9]*/stat 2>/dev/null
+  } | awk -v wan="$_ldw" '
+    function num(x) { return x ~ /^[0-9]+(\.[0-9]+)?$/ ? x : "0" }
+    function net(k) { nets = nets (nets == "" ? "" : ",") "\"" k "\":{\"dev\":\"" $2 "\",\"rx\":" num($3) ",\"tx\":" num($11) "}" }
+    $1 == "@model" { sub(/^@model ?/, ""); gsub(/[^ -~]|["\\]/, ""); model = $0; next }
+    $1 == "@up" { up = num($2); next }
+    $1 == "@load" { load = num($2) "," num($3) "," num($4); next }
+    $1 == "@cpu" { cpu = cpu (cpu == "" ? "" : ",") "["
+      for (i = 3; i <= 10; i++) cpu = cpu (i > 3 ? "," : "") num($i)
+      cpu = cpu "]"; next }
+    $1 == "@mem" { mem[$2] = num($3); next }
+    $1 == "@net" { if ($2 !~ /^[A-Za-z0-9._@-]+$/) next; if ($2 == wan) net("wan"); if ($2 == "pkvpn") net("vpn"); next }
+    $1 == "@conn" { conn = $2 == "" ? "null" : num($2); next }
+    $1 == "@temp" { if ($2 ~ /^[0-9]+$/) temp = temp (temp == "" ? "" : ",") $2; next }
+    $1 == "@df" { if (NF >= 6 && $NF ~ /^\// && $(NF - 4) ~ /^[0-9]+$/) df[++dn] = "[" $(NF - 4) "," num($(NF - 2)) "]"; next }
+    /^[0-9]+ \(/ {
+      # pid (name) state ...: the name may hold spaces and brackets, so up to the last one
+      a = index($0, "("); r = $0; e = 0
+      while ((i = index(r, ")")) > 0) { e += i; r = substr(r, i + 1) }
+      name = substr($0, a + 1, e - a - 1); gsub(/[^A-Za-z0-9._:\/@+-]/, "_", name)
+      split(substr($0, e + 2), f, " ")
+      if (f[12] + f[13] == 0) next
+      procs = procs (procs == "" ? "" : ",") "[" $1 "," num(f[20]) ",\"" name "\"," (f[12] + f[13]) "," num(f[22]) "]"
+    }
+    END {
+      printf "{\"model\":\"%s\",\"uptime\":%s,\"load\":[%s],\"cpu\":[%s],\"mem\":{\"total\":%s,\"available\":%s},", \
+        model, num(up), load, cpu, num(mem["Total"]), num(mem["Available"])
+      printf "\"net\":{%s},\"connections\":%s,\"temp\":[%s],", nets, conn, temp
+      printf "\"disk\":{\"flash\":%s,\"tmp\":%s},\"procs\":[%s]}", (1 in df) ? df[1] : "null", (2 in df) ? df[2] : "null", procs
+    }')"
+}
+
 lines_json() { if [ -f "$1" ]; then jq -Rsc 'split("\n") | map(select(. != ""))' "$1"; else echo '[]'; fi; }
 
 # the CSV of podkop-probe -o: n,verdict,ok,total,min,median,p90,mbit_s,exit_ip,country,youtube,youtube_ms,"node"
@@ -3065,6 +3115,7 @@ case "$_cmd" in
   sub-info)      cmd_sub_info ;;
   probe-nodes)   cmd_probe_nodes ;;
   traffic)       cmd_traffic ;;
+  load)          cmd_load ;;
   uninstall)
     [ -f /usr/share/podkop-agent/install.sh ] || fail not_found "install.sh is not on the router"
     env -u SSH_ORIGINAL_COMMAND -u SSH_CONNECTION -u SSH_CLIENT \
@@ -3083,7 +3134,7 @@ case "$_cmd" in
       _run-upgrade) run_upgrade "$1" ;;
     esac ;;
   help|-h|--help)
-    echo "podkop-agent $AGENT_VERSION: status config-get validate apply job pin proxies exit-ip exit-ips delays logs watch service probe-start probe-status probe-config probe-cron sub-info probe-nodes traffic sections diagnostics eligibility heal heal-off heal-links strict protect safe-mode resolve site-check server-switch ipv6 vpn upgrade uninstall version" ;;
+    echo "podkop-agent $AGENT_VERSION: status config-get validate apply job pin proxies exit-ip exit-ips delays logs watch service probe-start probe-status probe-config probe-cron sub-info probe-nodes traffic load sections diagnostics eligibility heal heal-off heal-links strict protect safe-mode resolve site-check server-switch ipv6 vpn upgrade uninstall version" ;;
   *) fail bad_request "unknown command $_cmd" ;;
 esac
 # end of podkop-agent

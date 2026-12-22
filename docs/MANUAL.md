@@ -141,6 +141,15 @@ that already runs there are taken into **Keys and usage** and the rules.
 - **Servers kept out** (**Keys and usage**): a server whose real
   connections fail in bursts twice in a day is left out of the nightly pick
   and of moves for 7 days; **Forgive** takes it back at once.
+- **Router load** (agent 0.39): the router's CPU, memory, traffic,
+  connections, temperature and free flash over the last hour to 14 days, a
+  sample every minute (**Record**: 10 s to 5 min, or off). A sample is the
+  average between two readings of the router's counters; a chart's point is
+  the highest sample in its step. For a speed test, set 10 s first. **CPU
+  was full** counts the time with 90% of the CPU or 95% of one core in use:
+  then the router is the limit, not the server or the line. With hardware
+  flow offloading the line's traffic may count too low. **Download CSV**
+  gives every sample as a table, without addresses or sites.
 - **Self-heal** (on by default, **Connection health → Self-heal**): the
   router tests the server each URLTest rule uses every 30 s; when none of the
   rule's own servers answers in two checks in a row (30–75 s) while the

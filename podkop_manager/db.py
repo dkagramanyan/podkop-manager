@@ -11,6 +11,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from . import routerload
 from .podkop import parse_log
 
 SCHEMA = """
@@ -99,6 +100,14 @@ CREATE TABLE IF NOT EXISTS switches (
   from_tag TEXT NOT NULL, to_tag TEXT NOT NULL, kind TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS switches_router_t ON switches (router_id, t);
+-- 1.70: the router's load (routerload.py), one row per sample
+CREATE TABLE IF NOT EXISTS load (
+  router_id INTEGER NOT NULL, t REAL NOT NULL, seconds REAL NOT NULL, cpu REAL, core REAL, softirq REAL, singbox_cpu REAL,
+  load1 REAL, mem_total REAL, mem_used REAL, singbox_mem REAL, wan_down REAL, wan_up REAL, vpn_down REAL, vpn_up REAL,
+  connections INTEGER, temp REAL, flash_free REAL, tmp_used REAL, top TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS load_router_t ON load (router_id, t);
+CREATE INDEX IF NOT EXISTS load_t ON load (t);
 """
 
 KEY_FIELDS = {"label", "limit_source", "limit_gb", "period", "reset_time", "action", "threshold",
@@ -231,14 +240,14 @@ class DB:
     def _delete_router(self, rid: int) -> None:
         self.x("DELETE FROM key_usage WHERE key_id IN (SELECT id FROM keys WHERE router_id = ?)", rid)
         for table in ("events", "logs", "versions", "probe_runs", "drafts", "auto_rules", "keys", "traffic",
-                      "connection_checks", "incidents", "observations", "switches"):
+                      "connection_checks", "incidents", "observations", "switches", "load"):
             self.x(f"DELETE FROM {table} WHERE router_id = ?", rid)
         self.x("DELETE FROM probe_settings WHERE router_id = ?", rid)
         # the hub's per-router settings, so a router that gets this id later starts clean
         for name in ("traffic", "avoid", "moved", "lists_to_rules", "countries_to_rules", "rules_base", "imported",
                      "rule_keys", "rule_keys_base", "rule_links", "rule_links_base", "keys_synced",
                      "reliability", "server_health", "kuma_token", "heal_probe", "entry_ips",
-                     "router_pending", "pending_version", "last_undone", "watch", "hold", "bad_servers", "lists_copy", "auto_restart_at"):
+                     "router_pending", "pending_version", "last_undone", "watch", "hold", "bad_servers", "lists_copy", "auto_restart_at", "load"):
             self.x("DELETE FROM settings WHERE key = ?", f"{name}:{rid}")
         self.x("DELETE FROM routers WHERE id = ?", rid)
 
@@ -299,6 +308,7 @@ class DB:
         for table in ("connection_checks", "observations", "switches"):
             self.x(f"DELETE FROM {table} WHERE t < ?", now - 14 * 86400)
         self.x("DELETE FROM incidents WHERE last < ?", now - 14 * 86400)
+        self.x("DELETE FROM load WHERE t < ?", now - routerload.KEEP_DAYS * 86400)
         # each version holds a whole config and each probe run all its rows: keep the newest
         self.x("DELETE FROM versions WHERE state != 'scheduled' AND id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER "
                "(PARTITION BY router_id ORDER BY id DESC) AS n FROM versions) WHERE n > ?)", versions)
@@ -307,6 +317,34 @@ class DB:
                "ROW_NUMBER() OVER (PARTITION BY router_id ORDER BY id DESC) AS n FROM probe_runs WHERE result IS NOT NULL) WHERE n > ?) "
                "AND id NOT IN (SELECT max(id) FROM probe_runs WHERE result IS NOT NULL AND trigger != 'heal' GROUP BY router_id)",
                probe_results)
+
+    # --- the router's load -------------------------------------------------------------
+    def add_load(self, rid: int, t: float, row: dict) -> None:
+        cols = [*routerload.COLUMNS, "top"]
+        self.x(f"INSERT INTO load (router_id, t, {', '.join(cols)}) VALUES (?, ?{', ?' * len(cols)})", rid, t, *(row[c] for c in cols))
+
+    def load_rows(self, rid: int, since: float) -> list[dict]:
+        return self.q("SELECT * FROM load WHERE router_id = ? AND t >= ? ORDER BY t", rid, since)
+
+    def load_points(self, rid: int, since: float, step: int) -> list[dict]:
+        """The highest value of each column in every step seconds."""
+        cols = ", ".join(f"max({c}) AS {c}" for c in routerload.COLUMNS if c != "seconds")
+        return self.q(f"SELECT CAST(t / ? AS INTEGER) * ? AS t, {cols} FROM load WHERE router_id = ? AND t >= ? GROUP BY 1 ORDER BY 1",
+                      step, step, rid, since)
+
+    def load_summary(self, rid: int, since: float) -> dict:
+        """Averages, highest values, how long the CPU was full, and the samples with the busiest CPU and the newest."""
+        cols = [c for c in routerload.COLUMNS if c != "seconds"]
+        r = self.one(f"SELECT count(*) AS n, sum(seconds) AS seconds, sum(CASE WHEN cpu >= ? OR core >= ? THEN seconds ELSE 0 END) AS full_s, "
+                     + ", ".join(f"avg({c}) AS avg_{c}, max({c}) AS max_{c}" for c in cols)
+                     + " FROM load WHERE router_id = ? AND t >= ?", routerload.FULL_CPU, routerload.FULL_CORE, rid, since)
+        pick = "SELECT * FROM load WHERE router_id = ? AND t >= ? ORDER BY {} DESC LIMIT 1"
+        rows = [self.one(pick.format(o), rid, since) for o in ("cpu", "t")]
+        for x in rows:
+            if x:
+                x["top"] = json.loads(x["top"])
+        return {"samples": r["n"], "seconds": r["seconds"] or 0, "full": r["full_s"] or 0, "busiest": rows[0], "last": rows[1],
+                "avg": {c: r[f"avg_{c}"] for c in cols}, "max": {c: r[f"max_{c}"] for c in cols}}
 
     # --- config versions ------------------------------------------------------------
     def observe(self, rid: int, source: str, data: dict, context: dict, now: float | None = None) -> int | None:
