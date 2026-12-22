@@ -304,6 +304,19 @@ def test_an_upgraded_engine_is_seen_although_its_file_is_older(tmp_path):
     assert (tmp_path / "asked").read_text() == "x\nx\n"
 
 
+def test_an_engine_upgraded_behind_a_link_is_seen(tmp_path):
+    # /usr/bin/sing-box may be a link (the program on a USB drive): the link itself does not change
+    f = _agent_file(tmp_path)
+    env = dict(os.environ, PATH=f"{tmp_path}/bin:{os.environ['PATH']}")
+    _program(tmp_path, "podkop", "echo 0.7.24\n")
+    (tmp_path / "usb/bin").mkdir(parents=True)
+    (tmp_path / "bin/sing-box").symlink_to(tmp_path / "usb/bin/sing-box")
+    for rev in (28, 31):
+        _engine(tmp_path / "usb", rev)
+        p = subprocess.run(["sh", "-c", f'. "{f}"; static_json', str(f)], env=env, capture_output=True, text=True, timeout=30)
+        assert json.loads(p.stdout)["engine_rev"] == rev, p.stderr
+
+
 def test_status_tells_the_engines_release(tmp_path):
     f = _agent_file(tmp_path)
     p = subprocess.run(["sh", "-c", f'''. "{f}"
@@ -525,6 +538,9 @@ def test_the_dialog_says_that_connections_were_cut_only_when_they_were(tmp_path,
             text = page.locator(".result.ok").inner_text()
             assert text == "Applied without restarting podkop: only servers changed." + (
                 " Open connections were cut once; apps reconnect." if reloaded else "")
+            # and so does the events list (an older agent does not say: it always reloaded)
+            said = page.evaluate("async (d) => (await import('/static/model.js')).EVENT_TEXT.applied(d)", {"hot": True, "restarted": True, "reloaded": reloaded})
+            assert ("reloaded them" in said) == reloaded
             browser.close()
     finally:
         srv.should_exit = True

@@ -174,7 +174,7 @@ export function diffSummary(diff) {
 // --- events ---------------------------------------------------------------------------------
 
 export const EVENT_TEXT = {
-  applied: (d) => (d.hot ? "Servers applied, sing-box reloaded them without a podkop restart" : d.restarted ? "Settings applied, podkop restarted" : "Settings saved, podkop is stopped"),
+  applied: (d) => (d.hot ? (d.reloaded === false ? "Servers applied, nothing for sing-box to reload" : "Servers applied, sing-box reloaded them without a podkop restart") : d.restarted ? "Settings applied, podkop restarted" : "Settings saved, podkop is stopped"),
   reverted: (d) => `Change undone: ${d.reason}`,
   revert_failed: (d) => `Change failed and podkop does not run with the old settings either: ${d.revert_reason}`,
   apply_interrupted: (d) => d.message || "A change was cut off (reboot?): the old settings are back",
