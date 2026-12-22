@@ -441,45 +441,57 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
         router_or_404(rid)
         return db.events(rid, max(1, min(limit, 1000)))
 
-    def stored_logs(rid: int, q: str, limit: int, source: str, level: str, since: float | None, until: float | None):
+    LOG_ROWS = 100000        # warnings and errors looked at for problems
+
+    def stored_logs(rid: int, q: str, limit: int, source: str, level: str, since: float | None, until: float | None, problem: str):
         router_or_404(rid)
         split = lambda v: [x for x in v.split(",") if x]  # noqa: E731
         # a start without an end: the lines from that time on, not the newest ones
-        return db.logs(rid, q, limit, split(source), split(level), since=since, until=until,
-                       first=since is not None and until is None)
+        first = since is not None and until is None
+        if not problem:
+            return db.logs(rid, q, limit, split(source), split(level), since=since, until=until, first=first)
+        levels = [x for x in ("warn", "error") if not level or x in split(level)]      # (the others belong to no problem)
+        # (the newest ones, as for /logs/problems)
+        rows = [r for r in (db.logs(rid, q, LOG_ROWS, split(source), levels, since=since, until=until) if levels else [])
+                if reliability.problem_key(podkop.parse_log(r["line"])) == problem]
+        return rows[:limit] if first else rows[-limit:]
 
     @app.get("/api/routers/{rid}/logs", dependencies=[api])
-    async def logs(rid: int, q: str = "", limit: int = 500, source: str = "", level: str = "",
-                   since: float | None = None, until: float | None = None):
+    def logs(rid: int, q: str = "", limit: int = 500, source: str = "", level: str = "",
+             since: float | None = None, until: float | None = None, problem: str = ""):
         """Stored lines, oldest first (the newest `limit` of them, or of those
         between since and until, in seconds since 1970); source and level take
-        comma separated values."""
-        rows = stored_logs(rid, q, max(1, min(limit, 5000)), source, level, since, until)
+        comma separated values; problem: the key of one of /logs/problems, for
+        its lines only. (No async, like /logs/problems.)"""
+        rows = stored_logs(rid, q, max(1, min(limit, 5000)), source, level, since, until, problem)
         for r in rows:
             p = podkop.parse_log(r["line"])
-            r["time"], r["msg"] = p["time"], p["msg"]
+            r["time"], r["msg"], r["short"], r["problem"] = p["time"], p["msg"], podkop.short_log(p), reliability.problem_key(p)
         return rows
 
-    @app.get("/api/routers/{rid}/logs/summary", dependencies=[api])
-    async def logs_summary(rid: int, since: float | None = None, until: float | None = None):
-        """Counts from the stored warnings and errors between since and until
-        (default: the last 24 hours): failures per server and hour, URLTest
-        switches per rule, names without a DNS answer."""
+    @app.get("/api/routers/{rid}/logs/problems", dependencies=[api])
+    def logs_problems(rid: int, since: float | None = None, until: float | None = None):
+        """What the stored warnings and errors between since and until (default:
+        the last 24 hours) say, as problems in plain words, and URLTest
+        switches per rule. (No async: many lines take a second, in a thread.)"""
         rt = router_or_404(rid)
         until = until if until is not None else time.time()
         since = since if since is not None else until - 86400
-        rows = db.logs(rid, "", 100000, levels=["warn", "error"], since=since, until=until, first=True)
+        rows = db.logs(rid, "", LOG_ROWS, levels=["warn", "error"], since=since, until=until)
         switches = {r["rule"]: r["n"] for r in db.q("SELECT rule, count(*) AS n FROM switches WHERE router_id = ? "
                                                     "AND t >= ? AND t <= ? AND kind = 'urltest' GROUP BY rule", rid, since, until)}
-        names = podkop.tag_names(((rt.config or {}).get("config")) or {})
-        return dict(reliability.log_summary(rows, names, switches), since=since, until=until, lines=len(rows))
+        events = [dict(e, data=json.loads(e["data"])) for e in db.q(
+            "SELECT t, type, data FROM events WHERE router_id = ? AND type IN ('vpn', 'vpn_down', 'vpn_up') ORDER BY id", rid)]
+        return {"since": since, "until": until, "lines": len(rows), "switches": switches,
+                "problems": reliability.log_problems(rows, (rt.config or {}).get("config") or {}, events, min(until, time.time()),
+                                                     db.config_changes(rid, since))}
 
     @app.get("/api/routers/{rid}/logs.txt", dependencies=[api])
-    async def logs_text(rid: int, q: str = "", source: str = "", level: str = "",
-                        since: float | None = None, until: float | None = None):
+    def logs_text(rid: int, q: str = "", source: str = "", level: str = "",
+                  since: float | None = None, until: float | None = None, problem: str = ""):
         """The same lines as a text file (up to 20000), each with the date this
         server stored it, after a line that says which router they are from."""
-        rows = stored_logs(rid, q, 20000, source, level, since, until)
+        rows = stored_logs(rid, q, 20000, source, level, since, until, problem)
         text = "".join(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['t']))}  {r['line']}\n" for r in rows)
         row, status = db.router(rid), router_or_404(rid).status or {}
         head = (f"# router {row['name']} ({row['host']}:{row['port']}), manager {__version__}, "
@@ -495,7 +507,8 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
     async def recent_logs(rid: int, lines: int = 300):
         """The router's own log buffer, read now."""
         rt = router_or_404(rid)
-        return [dict(podkop.parse_log(line), line=line)
+        zone = ((rt.status or {}).get("router") or {}).get("utc_offset") or ""
+        return [dict(p := podkop.parse_log(line), line=line, t=podkop.log_time(line, zone), short=podkop.short_log(p), problem=reliability.problem_key(p))
                 for line in await rt.agent.call("logs", str(min(lines, 2000)))]
 
     def needs(rt, capability: str, version: str) -> None:

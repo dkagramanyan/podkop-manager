@@ -270,7 +270,20 @@ that already runs there are taken into **Keys and usage** and the rules.
   only the country they see is checked (left out where they are not
   offered); whether one of them dislikes an address shows only after a
   login.
-- **Support report** (**Logs**): versions, state, settings, recent changes,
+- **Logs** starts with the **Problems** of the chosen time (last hour, 24
+  hours, 7 days or your own from and to): what does not work in plain words,
+  since when, how many times and for which sites. A problem that goes on now
+  is shown in full, also a VPN that is still off when nothing has asked for
+  it lately ("no new errors"); one that is over is one line: a click opens it. One kind
+  of failure of a rule or a server is one problem with its sites in it. **Show
+  lines** shows the lines of that problem and no others, the button next to it
+  opens the page where it can be fixed. (Failed DNS lookups can have fewer
+  lines than their count: sing-box writes one line for several.) The lines
+  below have the same time. The same error again within 5 minutes is one row
+  with a count; a click on a row shows the whole line as the router wrote it.
+  New lines wait below while you read. **More** has the download, the support
+  report and the router's own log, read now.
+- **Support report** (**Logs → More**): versions, state, settings, recent changes,
   events and the router's log in one text file. Servers become host-1,
   host-2…; ids, keys, passwords and subscription addresses are taken out.
   The rules' own domains stay: read it before you send it.

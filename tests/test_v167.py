@@ -264,12 +264,6 @@ def test_switches_are_counted_only_where_traffic_follows(tmp_path):
 
 # --- logs ---------------------------------------------------------------------------------------
 
-def test_vpn_errors_while_its_tunnel_is_down_are_noise():
-    line = ("Tue Dec  8 15:17:00 2026 daemon.err sing-box[1]: ERROR[0000] [3 1ms] connection: open connection to x.example:443 "
-            "using outbound/direct[vpn_1-out]: dial tcp 172.20.0.1:443: route ip+net : no such network interface")
-    assert podkop.parse_log(line)["level"] == "noise"
-
-
 def test_web_hold_switches_bad_servers_and_log_ranges(tmp_path, monkeypatch):
     from test_web import H, FakeHub, FakeRouter, client
 

@@ -52,6 +52,7 @@ export function connect() {
         toast(`${(S.routers[m.router_id] || {}).name}: ${eventText(m.event, m.data)}`, true);
       }
     } else if (m.type === "log") v.onLog && v.onLog(m);
+    else if (m.type === "logs_filled") v.onLogsFilled && v.onLogsFilled(m);
     else if (m.type === "probe") v.onProbe && v.onProbe(m);
     else if (m.type === "usage") v.onUsage && v.onUsage(m);
     else if (m.type === "load") v.onLoad && v.onLoad(m);

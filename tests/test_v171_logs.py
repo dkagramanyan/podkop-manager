@@ -1,11 +1,10 @@
-"""1.71.0, Logs: which names got no DNS answer, no failures made of normal lines,
-routine lines hidden, one clock for the page, a header in the downloaded log."""
+"""1.71.0, Logs: no failures made of normal lines, routine lines hidden, one clock for the page, a header in the downloaded log."""
 import datetime as dt
 import time
 
 import pytest
 
-from podkop_manager import __version__, podkop, reliability
+from podkop_manager import __version__, podkop
 
 SB = "Tue Dec 22 15:23:14 2026 daemon.err sing-box[1]: "
 VPN = "Tue Dec 22 15:23:14 2026 daemon.{} podkop-vpn[1]: "
@@ -15,22 +14,6 @@ PAUSED = SB + ("WARN[0000] [1 5.0s] dns: provider DNS does not answer for server
                "(context deadline exceeded), no fallback for it for 1m0s")
 DOWN = SB + ("WARN[0000] dns: server dns-server failed 2 times in a row (timeout), "
              "answering from provider DNS 192.0.2.53 until it is back")
-DOWN_0901 = SB + "WARN[0000] dns: server dns-server failed 2 times in a row: queries to it fail at once"
-
-
-# --- the summary (dns-logs-1) --------------------------------------------------------------------
-
-def test_the_summary_names_what_got_no_dns_answer():
-    lines = [ONE.format("a.example.com"), MORE.format(15, "a.example.com"), ONE.format("b.example.com"), PAUSED, PAUSED]
-    s = reliability.log_summary([{"t": 1000, "line": x} for x in lines], {}, {})
-    assert s["dns_names"] == {"a.example.com": 16, "b.example.com": 1}
-    assert s["dns_outages"] == 0 and s["dns_provider_silent"] == 2       # the fallback paused, not two lookups
-    assert s["servers"] == [] and s["worst_hour"] is None
-
-
-def test_the_summary_counts_a_dns_server_that_failed_itself():
-    s = reliability.log_summary([{"t": 1000, "line": x} for x in (DOWN, DOWN_0901)], {}, {})
-    assert s["dns_outages"] == 2 and s["dns_names"] == {} and s["dns_provider_silent"] == 0
 
 
 # --- Connection health (dns-logs-2) --------------------------------------------------------------
@@ -162,7 +145,7 @@ def test_the_downloaded_log_says_which_router_it_is(tmp_path, monkeypatch):
         assert ", agent 0.40.0, router UTC offset +0500, " in first
 
 
-# --- the page: one clock, servers in one row, the first 5000 lines, the DNS text -------------------
+# --- the page: one clock, servers in one row, the first 5000 lines -------------------------------
 
 def test_logs_page(tmp_path):
     pytest.importorskip("playwright.sync_api")
@@ -188,9 +171,6 @@ def test_logs_page(tmp_path):
     err = SB + "ERROR[0000] [{} 5.0s] connection: open connection to x.example:{} using outbound/vless[{}]: i/o timeout"
     for i, (port, tag) in enumerate(((80, "main-1-out"), (5222, "main-2-out"), (5222, "main-2-out"), (443, "main-2-out"))):
         add(t + dt.timedelta(seconds=i + 1), err.format(100 + i, port, tag))
-    now = dt.datetime.now(utc)
-    for i, line in enumerate((ONE.format("a.example.com"), MORE.format(4, "b.example.com"), PAUSED)):
-        add(now + dt.timedelta(seconds=i - 60), line)
     srv, th, base = _serve(TestHub(db, tmp_path / "id_ed25519", ROOT), db)
     live = "async (m) => (await import('/static/state.js')).S.view.onLog(m)"
     msg = {"router_id": 1, "t": time.time(), "line": "live", "msg": "live line", "source": "agent", "level": "info", "time": "00:00:00"}
@@ -209,30 +189,22 @@ def test_logs_page(tmp_path):
             page.click("button[type=submit]")
             page.wait_for_selector("#side a")
             page.goto(f"{base}/#/r/1/logs")
+            page.click("text=7 days")
             page.wait_for_selector(".logline")
-            # one clock: the browser's, date and time; the router's own when it differs
+            # one clock: the browser's, under its date; the router's own when it differs
             cell = [page.locator(".logline", has_text=x).locator("span").first for x in ("before", "after", "same clock")]
             local = day.astimezone(dt.timezone(dt.timedelta(hours=4)))
-            assert [c.inner_text() for c in cell] == [f"{local:%b} {local.day} {x}" for x in ("22:59:50", "23:00:10", "23:01:00")]
+            assert page.locator(".logday").first.inner_text() == f"{local:%A, %B} {local.day}"
+            assert [c.inner_text() for c in cell] == ["22:59:50", "23:00:10", "23:01:00"]
             assert [c.get_attribute("title") for c in cell] == ["the router's clock: 23:59:50", "the router's clock: 00:00:10", None]
             # errors of two servers, or of two ports, are not one row
             rows = page.locator(".logline.error", has_text="x.example")
             assert rows.count() == 3 and "×2" in rows.nth(1).inner_text() and "main-1-out" in rows.nth(0).inner_text()
-            # the summary's DNS part
-            page.wait_for_selector("text=no DNS answer for 2 names (b.example.com, a.example.com)")
-            assert "DNS server itself" not in page.locator("details.card > summary").inner_text()
-            # an engine that does not log the names yet: the pauses of its fallback are all there is
-            with db.lock:
-                db.conn.execute("DELETE FROM logs WHERE line LIKE '%exchange%failed%'")
-            page.reload()
-            page.wait_for_selector("text=the DNS server and the provider's DNS both did not answer 1 times")
-            page.wait_for_selector(".logline")
             # a live line is added below, also with a start time ...
             page.evaluate(live, msg)
             page.wait_for_selector("text=live line")
+            page.click("text=Custom")
             page.fill("#log-from", f"{local - dt.timedelta(hours=1):%Y-%m-%dT%H:%M}")
-            page.dispatch_event("#log-from", "change")
-            page.wait_for_selector("text=the first 5000 at most")
             page.wait_for_function("!document.querySelector('.loglines').innerText.includes('live line')")
             page.evaluate(live, msg)
             page.wait_for_selector("text=live line")
@@ -242,9 +214,10 @@ def test_logs_page(tmp_path):
                 db.conn.executemany("INSERT INTO logs (router_id, t, line, source, level) VALUES (1, ?, ?, 'agent', 'info')",
                                     [(old + i / 100, f"filler {i}") for i in range(5000)])
             page.fill("#log-from", f"{local - dt.timedelta(minutes=50):%Y-%m-%dT%H:%M}")
-            page.dispatch_event("#log-from", "change")
+            page.wait_for_selector("text=The first 5000 lines of this time.", timeout=60000)
             page.wait_for_function("document.querySelector('.loglines').innerText.includes('filler')", timeout=60000)
             page.evaluate(live, msg)
+            page.wait_for_timeout(300)
             assert "live line" not in page.locator(".loglines").inner_text()
             assert errors == [], errors
             browser.close()
