@@ -93,7 +93,9 @@ def main(argv: list[str] | None = None) -> int:
     app = create_app(db, hub, public_key, password,
                      os.environ.get("PODKOP_MANAGER_USER", "").strip() or "admin",
                      secure_cookies=os.environ.get("PODKOP_MANAGER_HTTPS", "") == "1")
-    uvicorn.run(app, host=host or "0.0.0.0", port=int(port), log_level="warning", proxy_headers=False)
+    # an open page's live stream never ends: without the limit the stop waits for it until Docker kills the process
+    # (after 10 s), and what is saved at a stop (alerts not sent yet) is lost
+    uvicorn.run(app, host=host or "0.0.0.0", port=int(port), log_level="warning", proxy_headers=False, timeout_graceful_shutdown=5)
     return 0
 
 

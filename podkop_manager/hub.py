@@ -251,7 +251,8 @@ class Hub:
         self.update_draft(rt)
         self.db.sync_sub_keys(rt.id, self.db.probe_settings(rt.id)["keys"])
         if bad := self.db.get_setting(f"bad_servers:{rt.id}"):       # marks of before 1.71 had sid and spx in their keys
-            self.db.set_setting(f"bad_servers:{rt.id}", {podkop.server_key(k): v for k, v in bad.items()})
+            self.db.set_setting(f"bad_servers:{rt.id}", {       # (of two for one server the longer one)
+                podkop.server_key(k): v for k, v in sorted(bad.items(), key=lambda kv: kv[1].get("until", 0))})
         try:
             self._lists_to_rules(rt.id)
             self._countries_to_rules(rt.id)
@@ -1683,7 +1684,7 @@ class Hub:
         again after 30 s, 2 min and 10 min: this server may reach the internet
         through the very router that is down. queue: then kept and sent when
         the channel works again (with its time), also when the manager stops
-        between two tries."""
+        before that (then maybe twice: a try cut short may have got through)."""
         def keep() -> None:
             q = (self.db.get_setting("notify_queue") or [])[-99:]
             self.db.set_setting("notify_queue", q + [{"t": time.time(), "message": message, "payload": payload,
@@ -1692,12 +1693,12 @@ class Hub:
         errors: dict[str, str] = {}
         only = None
         for wait in (30, 120, 600, 0)[-tries:]:
-            errors = await asyncio.to_thread(notify.send, settings, message, payload, only, silent)
-            if not errors or not wait:
-                break
-            only = set(errors)
-            log.info("notification not sent (%s), again in %s s", "; ".join(errors.values()), wait)
             try:
+                errors = await asyncio.to_thread(notify.send, settings, message, payload, only, silent)
+                if not errors or not wait:
+                    break
+                only = set(errors)
+                log.info("notification not sent (%s), again in %s s", "; ".join(errors.values()), wait)
                 await asyncio.sleep(wait)
             except asyncio.CancelledError:
                 if queue:
@@ -2103,9 +2104,10 @@ class Hub:
             o = (secs.get(name) or {}).get("options") or {}
             if (o.get("connection_type") or "proxy") != "proxy" or o.get("proxy_config_type") != "urltest":
                 continue
-            # (remembered with the repeats: whether two keys' links to one server look the same can differ at every read)
+            # (remembered with the repeats: whether two keys' links to one server look the same can differ at every
+            # read; what a manager before 1.71 remembered still has sni, sid and spx)
             all_ = servers(listed[name])
-            if servers(links) != servers(_list(o.get("urltest_proxy_links"))) and all_ != synced.get(name):
+            if servers(links) != servers(_list(o.get("urltest_proxy_links"))) and all_ != servers(synced.get(name) or []):
                 o["urltest_proxy_links"] = links
                 changed.append(name)
             synced[name] = all_

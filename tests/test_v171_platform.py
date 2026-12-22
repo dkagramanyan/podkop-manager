@@ -3,6 +3,7 @@ server's clock on the pages, alerts and messages across a restart, the login
 limit behind a proxy, how long logs are kept, failed backups."""
 import asyncio
 import datetime as dt
+import http.client
 import io
 import random
 import re
@@ -179,6 +180,23 @@ def test_a_bad_server_mark_of_an_earlier_version_still_counts(db, tmp_path):
         hub._start_router(db.router(1))
     asyncio.run(go())
     assert list(hub.bad_servers(1)) == [podkop.server_key(reality("s.example"))]
+
+
+def test_of_two_marks_for_one_server_the_longer_one_stays(db, tmp_path):
+    old = "vless://u@s.example:443?pbk=k&security=reality&sid={}&sni=a.example&type=tcp"
+    db.set_setting("bad_servers:1", {old.format("01"): {"until": time.time() + 3600}, old.format("02"): {"bursts": [time.time()]}})
+    hub, _ = _restart(db, tmp_path)
+    assert len(hub.bad_servers(1)) == 1
+
+
+def test_an_update_does_not_undo_a_restored_config(db, tmp_path):
+    # the rule's older list was put back on the router; what 1.70 remembered of the key's list says: do not change it
+    links = [f"vless://u@s{i}.example:443?type=tcp&security=reality&pbk=k&fp=chrome&sni=a.example&sid=01&spx=%2F#n" for i in range(3)]
+    round_, applied, hub, _ = _key_rule(db, tmp_path, lambda: links)
+    podkop.sections_by_name(asyncio.run(hub.config(1))["config"])["main"]["options"]["urltest_proxy_links"] = links[:2]
+    db.set_setting("keys_synced:1", {"main": [x.replace("&fp=chrome", "").split("#")[0] for x in links]})
+    round_()
+    assert applied == []
 
 
 # --- the server's clock ----------------------------------------------------------------------------
@@ -358,6 +376,51 @@ def test_an_alert_waiting_for_its_next_try_survives_a_stop(db, tmp_path, monkeyp
     assert [(m["message"], m["channels"]) for m in q] == [("home: the manager cannot reach the router: x", ["webhook"])]
 
 
+def test_an_alert_that_is_being_sent_survives_a_stop(db, tmp_path, monkeypatch):
+    go_on = threading.Event()
+    monkeypatch.setattr(notify, "send", lambda *_a: go_on.wait(5) and {})        # (a connection nobody answers)
+    db.set_setting("notify", {"webhook_url": "http://192.0.2.9/x"})
+    hub, rt = _restart(db, tmp_path)
+
+    async def go():
+        hub._event(rt, "router_offline", {"message": "x"})
+        await asyncio.sleep(0.1)
+        await hub.stop()
+        await asyncio.sleep(0)
+        go_on.set()
+    asyncio.run(go())
+    assert [m["message"] for m in db.get_setting("notify_queue")] == ["home: the manager cannot reach the router: x"]
+
+
+def test_the_manager_stops_although_a_page_is_open(tmp_path, monkeypatch):
+    # the page's live stream never ends; the stop must not wait for it (Docker kills after 10 s, and the alert is lost)
+    import uvicorn
+    from podkop_manager import __main__
+    ran = {}
+    monkeypatch.setenv("PODKOP_MANAGER_PASSWORD", "secret-pass")
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: ran.update(kw, app=app))
+    for loop in ("_scheduler", "_pruner", "_backup_loop", "_resume"):
+        monkeypatch.setattr(Hub, loop, _idle if loop != "_resume" else lambda _self: None)
+    monkeypatch.setattr(Hub, "download_engine", lambda _self: None)
+    assert __main__.main(["serve", "--data", str(tmp_path / "data"), "--listen", "127.0.0.1:0"]) == 0
+    limit = ran.get("timeout_graceful_shutdown")
+    assert limit and limit < 10
+    srv = uvicorn.Server(uvicorn.Config(**{**ran, "timeout_graceful_shutdown": 1}))
+    t = threading.Thread(target=lambda: asyncio.run(srv.serve()), daemon=True)
+    t.start()
+    while not srv.started:
+        time.sleep(0.05)
+    c = http.client.HTTPConnection("127.0.0.1", srv.servers[0].sockets[0].getsockname()[1], timeout=10)
+    c.request("POST", "/login", "user=admin&password=secret-pass", {"Content-Type": "application/x-www-form-urlencoded"})
+    r = c.getresponse()
+    r.read()
+    c.request("GET", "/api/stream", headers={"Cookie": r.getheader("set-cookie").split(";")[0]})
+    assert c.getresponse().status == 200
+    srv.should_exit = True
+    t.join(timeout=8)
+    assert not t.is_alive()
+
+
 def test_failed_backups_are_told_once_until_one_works(db, tmp_path, monkeypatch):
     key = tmp_path / "id_ed25519"
     key.write_text("x")
@@ -419,6 +482,16 @@ def test_without_https_the_forwarded_address_is_ignored(tmp_path, quick):
 
 def test_the_port_can_be_bound_to_one_address():
     assert "PODKOP_MANAGER_LISTEN: ${PODKOP_MANAGER_BIND:-0.0.0.0}:${PODKOP_MANAGER_PORT:-8080}" in (ROOT / "compose.yaml").read_text()
+
+
+@pytest.mark.parametrize("listen, asked", [("0.0.0.0:8080", "127.0.0.1:8080"), ("127.0.0.1:81", "127.0.0.1:81"), ("192.0.2.5:8080", "192.0.2.5:8080")])
+def test_the_health_check_asks_the_address_the_port_is_bound_to(monkeypatch, listen, asked):
+    import urllib.request
+    urls = []
+    monkeypatch.setenv("PODKOP_MANAGER_LISTEN", listen)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: urls.append(url))
+    exec(re.search(r'CMD python -c "(.+)"', (ROOT / "Dockerfile").read_text())[1])  # noqa: S102
+    assert urls == [f"http://{asked}/health"]
 
 
 # --- how long logs are kept ------------------------------------------------------------------------------------
