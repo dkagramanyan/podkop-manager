@@ -308,4 +308,4 @@ def test_web_hold_switches_bad_servers_and_log_ranges(tmp_path, monkeypatch):
         rows = c.get("/api/routers/1/logs", headers=H, params={"since": 150, "limit": 1}).json()
         assert [r["line"] for r in rows] == ["line 1"]          # from that time on, not the newest
         r = c.get("/api/routers/1/logs.txt", params={"since": 150})            # a plain link: no header
-        assert r.text.count("\n") == 2 and "line 2" in r.text and "attachment" in r.headers["content-disposition"]
+        assert r.text.count("\n") == 3 and "line 2" in r.text and "attachment" in r.headers["content-disposition"]

@@ -21,7 +21,7 @@ def test_log_summary_counts_failures_per_server_and_hour():
     assert [(x["tag"], x["name"], x["failures"], x["udp"]) for x in s["servers"]] == [("main-4-out", "Four", 5, 0),
                                                                                     ("main-3-out", "main-3-out", 3, 2)]
     assert s["servers"][0]["hours"] == {t0: 5} and s["worst_hour"] == {"t": t0, "failures": 5}
-    assert s["dns_timeouts"] == 1 and s["switches"] == {"main": 3}
+    assert s["dns_names"] == {} and s["dns_provider_silent"] == 1 and s["switches"] == {"main": 3}
     assert reliability.log_summary([], {}, {})["worst_hour"] is None
 
 
@@ -64,4 +64,4 @@ def test_log_summary_api(tmp_path):
         r = c.get("/api/routers/1/logs/summary", headers=H)
         assert r.status_code == 200, r.text
         d = r.json()
-        assert d["servers"][0]["failures"] == 3 and d["dns_timeouts"] == 1 and d["switches"] == {"main": 1} and d["lines"] == 4
+        assert d["servers"][0]["failures"] == 3 and d["dns_provider_silent"] == 1 and d["switches"] == {"main": 1} and d["lines"] == 4

@@ -446,7 +446,7 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
     async def logs_summary(rid: int, since: float | None = None, until: float | None = None):
         """Counts from the stored warnings and errors between since and until
         (default: the last 24 hours): failures per server and hour, URLTest
-        switches per rule, DNS timeouts."""
+        switches per rule, names without a DNS answer."""
         rt = router_or_404(rid)
         until = until if until is not None else time.time()
         since = since if since is not None else until - 86400
@@ -459,12 +459,18 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
     @app.get("/api/routers/{rid}/logs.txt", dependencies=[api])
     async def logs_text(rid: int, q: str = "", source: str = "", level: str = "",
                         since: float | None = None, until: float | None = None):
-        """The same lines as a text file (up to 20000), each with the date this server stored it."""
+        """The same lines as a text file (up to 20000), each with the date this
+        server stored it, after a line that says which router they are from."""
         rows = stored_logs(rid, q, 20000, source, level, since, until)
         text = "".join(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['t']))}  {r['line']}\n" for r in rows)
-        name = f"podkop-log-{router_or_404(rid).row['name']}-{time.strftime('%Y-%m-%d-%H%M')}.txt"
+        row, status = db.router(rid), router_or_404(rid).status or {}
+        head = (f"# router {row['name']} ({row['host']}:{row['port']}), manager {__version__}, "
+                f"agent {(status.get('agent') or {}).get('version') or 'unknown'}, "
+                f"router UTC offset {(status.get('router') or {}).get('utc_offset') or 'unknown'}, "
+                f"this server's UTC offset {time.strftime('%z')}\n")
+        name = f"podkop-log-{row['name']}-{time.strftime('%Y-%m-%d-%H%M')}.txt"
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)
-        return Response(text, media_type="text/plain; charset=utf-8",
+        return Response(head + text, media_type="text/plain; charset=utf-8",
                         headers={"Content-Disposition": f'attachment; filename="{safe}"'})
 
     @app.get("/api/routers/{rid}/logs/recent", dependencies=[api])
