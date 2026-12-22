@@ -948,7 +948,8 @@ def log_reason(p: dict) -> dict | None:
     msg, _, context = p["msg"].partition(REQUEST)
     if m := DNS_FAILED.search(msg):
         server, more, span, name, reason = m.groups()
-        reason = reason and f"lookup {name}: {reason}"
+        lookup = f"lookup {name}: {reason}"
+        reason = reason and (lookup if any(rx.search(lookup) for rx, _ in _REASONS) else f"no DNS answer ({reason})")
         rule = server.removesuffix("-domain-resolver")
         vpn = NO_INTERFACE in (reason or "") and rule != server
         why = _why(reason or "", vpn)

@@ -52,6 +52,7 @@ SELF = "DNS gave no address for the server itself"
     (MORE.format(4, "a.example.com").replace("context deadline exceeded", REFUSED), None,
      "no DNS answer (the connection was refused) (4 more failed in 10s)"),
     (ONE.format("a.example.com").replace("context deadline exceeded", "unexpected EOF"), None, "no DNS answer (the connection was closed)"),
+    (ONE.format("a.example.com").replace("context deadline exceeded", "something new"), None, "no DNS answer (something new)"),
     (OPEN + "direct[direct-out]: lookup a.example.com: " + REFUSED, "direct", "no DNS answer (the connection was refused)"),
     # the server's own name has no address: the site exists
     (OPEN + "vless[main-1-out]: lookup s1.example.net: NXDOMAIN", "main-1-out", SELF),
