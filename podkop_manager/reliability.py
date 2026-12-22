@@ -326,7 +326,7 @@ def log_problems(rows: list[dict], config: dict, events: list[dict], now: float,
     out = []
     for key, x in found.items():
         what, whose = key[:2]
-        kind, detail, page, over = what, "", None, False
+        kind, detail, page, over, still = what, "", None, False, False
         rule = tag = server = None
         if what == "vpn":
             rule = whose
@@ -336,6 +336,8 @@ def log_problems(rows: list[dict], config: dict, events: list[dict], now: float,
                 title += f" (rule {rule})"
             detail = f"Sites of rule {rule} {'did' if over else 'do'} not open."
             page = "vpn" if own else "rules"
+            # is it down until now, with or without new errors? None: not known (without events: the router sends one after a minute)
+            still = not over if own and events else None
         elif what in ("dns_name", "dns_server"):
             rule = _resolver_rule(whose)
             page = "rules" if rule else None
@@ -380,7 +382,7 @@ def log_problems(rows: list[dict], config: dict, events: list[dict], now: float,
                 detail = "The DNS server knows no address for these names." if key[2] == "have no address" else ""
         worst = max(x["hours"].items(), key=lambda h: h[1])
         out.append({"key": "|".join(key), "kind": kind, "title": title, "detail": detail, "rule": rule, "tag": tag, "server": server,
-                    "count": x["count"], "first": x["first"], "last": x["last"], "active": not over and now - x["last"] < ACTIVE,
+                    "count": x["count"], "first": x["first"], "last": x["last"], "active": not over and now - x["last"] < ACTIVE, "still": still,
                     "names": dict(sorted(x["names"].items(), key=lambda n: -n[1])[:10]),
                     "worst_hour": {"t": worst[0], "count": worst[1]}, "udp": x["udp"], "page": page})
     titles = [p["title"] for p in out]
