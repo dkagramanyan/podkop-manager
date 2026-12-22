@@ -39,8 +39,10 @@ def classify(message: str, code: int = 0) -> str | None:
     s = message.lower()
     if "fetch rule-set" in s:        # sing-box could not download a community or remote list: it stays stale
         return "lists"
-    if "falls back to provider dns when it fails" in s or "no provider dns fallback for server" in s:
-        return None                  # the engine's notes about its settings at each start
+    # the engine's notes about its settings at each start, and a DNS server that is back
+    if re.search(r"dns: (?:server \S+ (?:falls back to provider dns when it fails|answers again)|no provider dns fallback for server"
+                 r"|provider dns (?:for the fallback )?on |provider dns, each through)", s):
+        return None
     if code in (401, 403, 429) or re.search(r"(?:status code|http[/\d.]*|http status)\s*[:=]?\s*(401|403|429)\b", s):
         return "access"
     if "dns:" in s or "could not resolve" in s or "enotfound" in s:

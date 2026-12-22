@@ -53,6 +53,10 @@ def test_normal_lines_are_no_failures(tmp_path, monkeypatch):
         VPN.format("info") + "TLS: tls_multi_process: initial untrusted session promoted to trusted",
         SB + "WARN[0000] dns: server dns-server falls back to provider DNS when it fails",
         SB + "WARN[0000] dns: no provider DNS fallback for server vpn_1-domain-resolver: bind_interface pkvpn of outbound vpn_1-out",
+        SB + "WARN[0000] dns: provider DNS for the fallback on wan (wan): 192.0.2.53, 192.0.2.54",
+        SB + "WARN[0000] dns: provider DNS on wan (wan): 192.0.2.53, 192.0.2.54",
+        SB + "WARN[0000] dns: provider DNS, each through its uplink: wan (wan): 192.0.2.53",
+        SB + "WARN[0000] dns: server dns-server answers again, provider DNS no longer used",
         "Tue Dec 22 13:13:05 2026 user.notice podkop: [info] GitHub is unavailable [1/10] (max-timeout=5)",
     ]) == []
 
@@ -60,11 +64,13 @@ def test_normal_lines_are_no_failures(tmp_path, monkeypatch):
 def test_failures_and_switches_are_still_observed(tmp_path, monkeypatch):
     seen = _observations(tmp_path, monkeypatch, [
         VPN.format("err") + "TLS Error: TLS key negotiation failed to occur within 60 seconds (check your network connectivity)",
-        ONE.format("a.example.com"),
+        VPN.format("notice") + "[server] Inactivity timeout (--ping-restart), restarting",       # OpenVPN logs it at info
+        ONE.format("a.example.com"), PAUSED, DOWN,
         SB + "ERROR[0000] [2 5.0s] connection: open connection to x.example:443 using outbound/vless[main-4-out]: i/o timeout",
         SB + "WARN[0000] outbound/urltest[main-urltest-out]: switched from outbound main-1-out to main-2-out",
     ])
-    assert [(o["kind"], o["scope"]) for o in seen] == [("transport", "unattributed"), ("dns", "unattributed"),
+    assert [(o["kind"], o["scope"]) for o in seen] == [("transport", "unattributed"), ("transport", "unattributed"),
+                                                      *[("dns", "unattributed")] * 3,
                                                       ("transport", "main-4-out"), ("switch", "main-urltest-out")]
 
 
@@ -215,6 +221,12 @@ def test_logs_page(tmp_path):
             # the summary's DNS part
             page.wait_for_selector("text=no DNS answer for 2 names (b.example.com, a.example.com)")
             assert "DNS server itself" not in page.locator("details.card > summary").inner_text()
+            # an engine that does not log the names yet: the pauses of its fallback are all there is
+            with db.lock:
+                db.conn.execute("DELETE FROM logs WHERE line LIKE '%exchange%failed%'")
+            page.reload()
+            page.wait_for_selector("text=the DNS server and the provider's DNS both did not answer 1 times")
+            page.wait_for_selector(".logline")
             # a live line is added below, also with a start time ...
             page.evaluate(live, msg)
             page.wait_for_selector("text=live line")

@@ -37,7 +37,9 @@ export async function viewLogs(main, id) {
     const worstOf = (hours) => Object.entries(hours).sort((a, b) => b[1] - a[1])[0];
     const names = Object.keys(d.dns_names);
     const dns = (names.length ? `, no DNS answer for ${names.length} name${names.length > 1 ? "s" : ""} (${names.slice(0, 5).join(", ")}${names.length > 5 ? ", …" : ""})` : "")
-      + (d.dns_outages ? `, the DNS server itself failed ${d.dns_outages} times` : "");
+      + (d.dns_outages ? `, the DNS server itself failed ${d.dns_outages} times` : "")
+      // (an engine before the lines with names logs only this)
+      + (!names.length && d.dns_provider_silent ? `, the DNS server and the provider's DNS both did not answer ${d.dns_provider_silent} times` : "");
     const dnsTitle = names.length ? `Failed lookups (a burst is counted under its last name): ${names.map((x) => `${x} ${d.dns_names[x]}`).join(", ")}`
       + (d.dns_provider_silent ? `. The provider's DNS did not answer either: ${d.dns_provider_silent} times` : "") : null;
     put(summary, h("summary", {}, h("strong", {}, "Summary"), h("span", { class: "small muted", title: dnsTitle },
