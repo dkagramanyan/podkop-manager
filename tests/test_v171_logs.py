@@ -1,11 +1,10 @@
-"""1.71.0, Logs: which names got no DNS answer, no failures made of normal lines,
-routine lines hidden, one clock for the page, a header in the downloaded log."""
+"""1.71.0, Logs: no failures made of normal lines, routine lines hidden, one clock for the page, a header in the downloaded log."""
 import datetime as dt
 import time
 
 import pytest
 
-from podkop_manager import __version__, podkop, reliability
+from podkop_manager import __version__, podkop
 
 SB = "Tue Dec 22 15:23:14 2026 daemon.err sing-box[1]: "
 VPN = "Tue Dec 22 15:23:14 2026 daemon.{} podkop-vpn[1]: "
@@ -15,22 +14,6 @@ PAUSED = SB + ("WARN[0000] [1 5.0s] dns: provider DNS does not answer for server
                "(context deadline exceeded), no fallback for it for 1m0s")
 DOWN = SB + ("WARN[0000] dns: server dns-server failed 2 times in a row (timeout), "
              "answering from provider DNS 192.0.2.53 until it is back")
-DOWN_0901 = SB + "WARN[0000] dns: server dns-server failed 2 times in a row: queries to it fail at once"
-
-
-# --- the summary (dns-logs-1) --------------------------------------------------------------------
-
-def test_the_summary_names_what_got_no_dns_answer():
-    lines = [ONE.format("a.example.com"), MORE.format(15, "a.example.com"), ONE.format("b.example.com"), PAUSED, PAUSED]
-    s = reliability.log_summary([{"t": 1000, "line": x} for x in lines], {}, {})
-    assert s["dns_names"] == {"a.example.com": 16, "b.example.com": 1}
-    assert s["dns_outages"] == 0 and s["dns_provider_silent"] == 2       # the fallback paused, not two lookups
-    assert s["servers"] == [] and s["worst_hour"] is None
-
-
-def test_the_summary_counts_a_dns_server_that_failed_itself():
-    s = reliability.log_summary([{"t": 1000, "line": x} for x in (DOWN, DOWN_0901)], {}, {})
-    assert s["dns_outages"] == 2 and s["dns_names"] == {} and s["dns_provider_silent"] == 0
 
 
 # --- Connection health (dns-logs-2) --------------------------------------------------------------

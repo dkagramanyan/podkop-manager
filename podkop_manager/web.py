@@ -457,22 +457,24 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
         rows = stored_logs(rid, q, max(1, min(limit, 5000)), source, level, since, until)
         for r in rows:
             p = podkop.parse_log(r["line"])
-            r["time"], r["msg"] = p["time"], p["msg"]
+            r["time"], r["msg"], r["short"] = p["time"], p["msg"], podkop.short_log(p)
         return rows
 
-    @app.get("/api/routers/{rid}/logs/summary", dependencies=[api])
-    async def logs_summary(rid: int, since: float | None = None, until: float | None = None):
-        """Counts from the stored warnings and errors between since and until
-        (default: the last 24 hours): failures per server and hour, URLTest
-        switches per rule, names without a DNS answer."""
+    @app.get("/api/routers/{rid}/logs/problems", dependencies=[api])
+    def logs_problems(rid: int, since: float | None = None, until: float | None = None):
+        """What the stored warnings and errors between since and until (default:
+        the last 24 hours) say, as problems in plain words, and URLTest
+        switches per rule. (No async: many lines take a second, in a thread.)"""
         rt = router_or_404(rid)
         until = until if until is not None else time.time()
         since = since if since is not None else until - 86400
-        rows = db.logs(rid, "", 100000, levels=["warn", "error"], since=since, until=until, first=True)
+        rows = db.logs(rid, "", 100000, levels=["warn", "error"], since=since, until=until)
         switches = {r["rule"]: r["n"] for r in db.q("SELECT rule, count(*) AS n FROM switches WHERE router_id = ? "
                                                     "AND t >= ? AND t <= ? AND kind = 'urltest' GROUP BY rule", rid, since, until)}
-        names = podkop.tag_names(((rt.config or {}).get("config")) or {})
-        return dict(reliability.log_summary(rows, names, switches), since=since, until=until, lines=len(rows))
+        events = [dict(e, data=json.loads(e["data"])) for e in db.q(
+            "SELECT t, type, data FROM events WHERE router_id = ? AND type IN ('vpn', 'vpn_down', 'vpn_up') ORDER BY id", rid)]
+        return {"since": since, "until": until, "lines": len(rows), "switches": switches,
+                "problems": reliability.log_problems(rows, (rt.config or {}).get("config") or {}, events, until)}
 
     @app.get("/api/routers/{rid}/logs.txt", dependencies=[api])
     async def logs_text(rid: int, q: str = "", source: str = "", level: str = "",
@@ -495,7 +497,7 @@ def create_app(db: DB, hub: Hub, public_key: str, password: str, username: str =
     async def recent_logs(rid: int, lines: int = 300):
         """The router's own log buffer, read now."""
         rt = router_or_404(rid)
-        return [dict(podkop.parse_log(line), line=line)
+        return [dict(p := podkop.parse_log(line), line=line, short=podkop.short_log(p))
                 for line in await rt.agent.call("logs", str(min(lines, 2000)))]
 
     def needs(rt, capability: str, version: str) -> None:

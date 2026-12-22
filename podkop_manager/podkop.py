@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import csv
+import datetime as dt
 import io
 import ipaddress
 import re
@@ -158,7 +159,7 @@ def _entries(o: dict, kind: str) -> list[str]:
     return [x.strip().lower().rstrip(".") for x in raw if x.strip()]
 
 
-def _same_servers(o: dict) -> str:
+def same_servers(o: dict) -> str:
     """The section whose servers a 'selector of <section>-out' rule sends through, or ""."""
     m = re.search(r'"outbounds"\s*:\s*\[\s*"([A-Za-z0-9_]+)-out"\s*\]', str(o.get("outbound_json") or ""))
     return m.group(1) if m and o.get("proxy_config_type") == "outbound" else ""
@@ -198,7 +199,7 @@ def notes(config: dict) -> list[dict]:
                 if first and first != name:
                     taken.setdefault(first, []).append(d)
             for first, names in taken.items():
-                a, b = _same_servers(sections_by_name(config)[first]["options"]) or first, _same_servers(o) or name
+                a, b = same_servers(sections_by_name(config)[first]["options"]) or first, same_servers(o) or name
                 add(option, f"{_few(names)}: rule {first} comes first and takes "
                     + ("them" if len(names) > 1 else "it")
                     + (" (the same servers, so only the traffic count and a kill switch differ)" if a == b
@@ -796,8 +797,6 @@ LOG_SOURCES = ("podkop", "sing-box", "engine", "agent", "vpn")
 # Bonjour asks lb._dns-sd._udp.<its network>) and some zones never answer; nothing breaks, so they
 # are "noise", which Logs hides unless asked
 _NOISE = re.compile(r"exchanges? failed .*\.(?:in-addr|ip6)\.arpa\.? IN PTR\b"
-                    # a VPN rule's tunnel is down (VPN switched off): its outbound and DNS have no interface
-                    r"|: route ip\+net : no such network interface"
                     # proxy auto-discovery that devices try in every network (wpad.<their domain>)
                     r"|open connection to wpad\.[^\s:]*:\d+ using outbound/direct\[direct-out\]: lookup wpad\.")
 # ... and so are the lines other programs write every hour or at every VPN start and stop while all
@@ -889,3 +888,89 @@ def parse_log(line: str) -> dict:
     if source == "sing-box" and _NOISE.search(msg) or source in _ROUTINE and _ROUTINE[source].fullmatch(msg):
         level = "noise"
     return {"time": time_, "source": source, "level": level, "msg": msg}
+
+
+REQUEST = " | request "          # what RequestLogContext.enrich puts before a line's destination and outbound
+
+
+def raw_line(line: str) -> str:
+    """A stored line as the router wrote it (without what enrich added)."""
+    return line.partition(REQUEST)[0]
+
+
+def log_time(line: str, utc_offset: str) -> float | None:
+    """When the router wrote a syslog line, in seconds since 1970; its clock has this UTC offset ("+0300")."""
+    try:
+        return dt.datetime.strptime(f"{line[:24]} {utc_offset}", "%a %b %d %H:%M:%S %Y %z").timestamp()
+    except ValueError:
+        return None
+
+
+NO_INTERFACE = "no such network interface"      # the tunnel of a VPN rule is down
+OUTBOUND = re.compile(r"\boutbound/([^\s\[]+)\[([^\]]+)\]")
+DNS_FAILED = re.compile(r"dns: server (\S+): (?:(\d+) more )?exchanges? failed (?:in (\w+), the last )?for (\S+?)\.? IN \w+(?:: (.*))?")
+_DEST = re.compile(r"\bconnection to (\S+)")
+_REASONS = [(re.compile(rx, re.I), text) for rx, text in (
+    (r"no fakeip record", "the router no longer knows which site this address stands for"),
+    (r"^lookup .*(?:deadline exceeded|timeout|timed out)", "no DNS answer in time"),
+    (r"nxdomain|no such host", "there is no such site name"),
+    (r"^lookup .*empty result", "the site name has no address"),
+    (r"deadline exceeded|i/o timeout|timed out", "no answer in time"),
+    (r"connection refused", "the connection was refused"),
+    (r"connection reset", "the connection was reset"),
+    (r"no route to host|network is unreachable", "the network could not be reached"),
+    (r"client connection lost", "the connection was lost"),
+    (r"(?:^|: )(?:unexpected )?eof$|use of closed network connection|clientconn\.close|server sent goaway", "the connection was closed"),
+    (r"context canceled", "cancelled before it opened"))]
+
+
+def _why(reason: str, vpn: bool) -> str:
+    if NO_INTERFACE in reason:
+        return "the VPN is not connected" if vpn else "the network interface is missing"
+    known = next((text for rx, text in _REASONS if rx.search(reason)), "")
+    return known or (reason if len(reason) <= 120 else reason[:119] + "…")
+
+
+def log_reason(p: dict) -> dict | None:
+    """A failure in sing-box's log (p: parse_log's fields) in plain words:
+    {"what": the site, "via": the server's tag, a rule or "direct", "why",
+    "tag": sing-box's name of the outbound, "vpn": a VPN rule whose tunnel is
+    down}; None in them: the line does not say. None: no failure of a
+    connection or a lookup."""
+    if p["source"] != "sing-box" or p["level"] not in ("warn", "error", "noise"):
+        return None
+    msg, _, context = p["msg"].partition(REQUEST)
+    if m := DNS_FAILED.search(msg):
+        server, more, span, name, reason = m.groups()
+        rule = server.removesuffix("-domain-resolver")
+        vpn = NO_INTERFACE in (reason or "") and rule != server
+        why = _why(reason or "", vpn)
+        if why in ("", "no answer in time"):
+            why = "no DNS answer in time" if why else "no DNS answer"
+        return {"what": name, "via": rule if rule != server else None, "why": why + (f" ({more} more failed in {span})" if more else ""),
+                "tag": None, "vpn": vpn}
+    if not (dest := _DEST.search(msg)) and "listen packet connection" not in msg and " closed: " not in msg:
+        return None
+    # what follows the last outbound (or what was closed, or refused) is the reason
+    tags = list(OUTBOUND.finditer(msg))
+    if tags:
+        reason = msg[tags[-1].end():]
+    elif " closed: " in msg:
+        reason = msg.partition(" closed: ")[2]
+    else:
+        reason = msg[dest.end():] if dest else ""
+    if not (reason := reason.strip(" :")):
+        return None
+    known = dict(x.split("=", 1) for x in context.split() if "=" in x)
+    kind, tag = tags[-1].groups() if tags else ("", known.get("outbound", ""))
+    via = "direct" if tag == "direct-out" else tag if SERVER_TAG.fullmatch(tag) else re.sub(r"(?:-urltest)?-out$", "", tag)
+    what = dest[1] if dest else known.get("destination") or ("UDP traffic" if "listen packet" in msg else None)
+    vpn = NO_INTERFACE in reason and kind == "direct" and via != "direct"
+    return {"what": what, "via": via or None, "why": _why(reason, vpn), "tag": tag or None, "vpn": vpn}
+
+
+def short_log(p: dict) -> dict | None:
+    """The message of a parsed line for reading: {what, via, why} of log_reason,
+    or None when the message itself is as good."""
+    r = log_reason(p)
+    return {k: r[k] for k in ("what", "via", "why")} if r and r["what"] else None

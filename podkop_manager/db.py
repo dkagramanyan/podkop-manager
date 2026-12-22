@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS logs (
   id INTEGER PRIMARY KEY, router_id INTEGER NOT NULL, t REAL NOT NULL, line TEXT NOT NULL,
   source TEXT NOT NULL DEFAULT '', level TEXT NOT NULL DEFAULT 'info'
 );
-CREATE INDEX IF NOT EXISTS logs_router ON logs (router_id, id);
+-- 1.72: by time, not by id: lines the manager missed are stored later (it replaces logs_router)
+CREATE INDEX IF NOT EXISTS logs_router_t ON logs (router_id, t);
+DROP INDEX IF EXISTS logs_router;
 CREATE INDEX IF NOT EXISTS logs_t ON logs (t);
 CREATE TABLE IF NOT EXISTS versions (
   id INTEGER PRIMARY KEY, router_id INTEGER NOT NULL, t REAL NOT NULL, job TEXT, state TEXT NOT NULL,
@@ -180,6 +182,12 @@ class DB:
             with self.lock:
                 self.conn.executemany("UPDATE logs SET level = 'noise' WHERE id = ?", noise)
         self.set_setting("logs_noise_upto", upto)
+        # 1.72: the errors of a VPN rule whose tunnel is down are no noise any more (once)
+        if not self.get_setting("logs_vpn_shown"):
+            shown = [(p["level"], r["id"]) for r in self.q("SELECT id, line FROM logs WHERE level = 'noise' AND line LIKE '%no such network interface%'")
+                     if (p := parse_log(r["line"]))["level"] != "noise"]
+            self.many("UPDATE logs SET level = ? WHERE id = ?", shown)
+            self.set_setting("logs_vpn_shown", True)
         # 1.28.0 kept a rule's keys with its probe parameters
         for r in self.q("SELECT router_id, section, keys FROM auto_rules WHERE keys != '[]'"):
             if r["section"] not in self.rule_keys(r["router_id"]):
@@ -197,6 +205,17 @@ class DB:
     def x(self, sql: str, *args) -> int:
         with self.lock:
             return self.conn.execute(sql, args).lastrowid
+
+    def many(self, sql: str, rows: list) -> None:
+        """One statement for many rows, in one transaction."""
+        with self.lock:
+            self.conn.execute("BEGIN")
+            try:
+                self.conn.executemany(sql, rows)
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+            self.conn.execute("COMMIT")
 
     # --- settings ---------------------------------------------------------------
     def get_setting(self, key: str, default=None):
@@ -266,6 +285,10 @@ class DB:
         self.x("INSERT INTO logs (router_id, t, line, source, level) VALUES (?, ?, ?, ?, ?)",
                rid, time.time(), line, source, level)
 
+    def add_logs(self, rid: int, rows: list[tuple]) -> None:
+        """Lines written earlier: (t, line, source, level) each."""
+        self.many("INSERT INTO logs (router_id, t, line, source, level) VALUES (?, ?, ?, ?, ?)", [(rid, *r) for r in rows])
+
     def add_switch(self, rid: int, rule: str, from_tag: str, to_tag: str, kind: str, t: float | None = None) -> None:
         """kind: urltest (podkop's own choice moved) or moved (the manager moved the rule)."""
         self.x("INSERT INTO switches (router_id, t, rule, from_tag, to_tag, kind) VALUES (?, ?, ?, ?, ?, ?)",
@@ -295,8 +318,8 @@ class DB:
                 sql += f" AND {col} IN ({', '.join('?' * len(values))})"
                 args += values
         if first:
-            return self.q(sql + " ORDER BY id LIMIT ?", *args, limit)
-        rows = self.q(sql + " ORDER BY id DESC LIMIT ?", *args, limit)
+            return self.q(sql + " ORDER BY t, id LIMIT ?", *args, limit)
+        rows = self.q(sql + " ORDER BY t DESC, id DESC LIMIT ?", *args, limit)
         return rows[::-1]
 
     def prune(self, log_days: int = 14, event_days: int = 180, versions: int = 500, probe_results: int = 30) -> None:
