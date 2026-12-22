@@ -1,6 +1,6 @@
 // logs.js: part of podkop-manager's web interface (see app.js)
 
-import { pageHead, seg } from "./shell.js";
+import { pageHead, renders, seg } from "./shell.js";
 import { S } from "./state.js";
 import { api, h, hhmm, icon, longWhen, modal, plural, put, sameDay, toast } from "./ui.js";
 
@@ -213,8 +213,9 @@ export async function viewLogs(main, id) {
     g.count.textContent = `×${g.n}`;
     g.count.title = `${g.n} lines like this one`;
     // ("no DNS answer (4 more failed in 10s)": that was the first line's number)
-    const why = g.n === 2 && g.first.short && String(g.first.short.why || "").replace(/ \(\d+ more [^)]*\)$/, "");
-    if (why && why !== g.first.short.why) put(g.el.querySelector(".says"), says({ ...g.first.short, why }));
+    // (cut from the text in place: what is selected in it stays selected)
+    const more = g.n === 2 && g.first.short && / \(\d+ more [^)]*\)$/.exec(g.first.short.why || "");
+    if (more) { const why = g.el.querySelector(".says").lastChild; why.deleteData(why.length - more[0].length, more[0].length); }
   };
   // the line's row: an error goes into the row of the same error, also when other lines came in
   // between; any other line only into the last row
@@ -297,8 +298,10 @@ export async function viewLogs(main, id) {
     cut = full && qs.has("since") && !qs.has("until");
     box.dataset.full = full ? "1" : "";
     fill(list);
-    // (some came live and with the answer)
-    waiting = waiting.filter((m) => !list.slice(-100).some((r) => r.line === m.line && Math.abs(r.t - m.t) < 5));
+    // (some came live and with the answer: each line of the answer stands for one of them)
+    const stored = new Map();
+    for (const r of list) if (waiting.length && r.t > waiting[0].t - 5) stored.set(r.line, (stored.get(r.line) || 0) + 1);
+    waiting = waiting.filter((m) => { const n = stored.get(m.line); if (n) stored.set(m.line, n - 1); return !n; });
     drawWaiting();
   };
   // stored meanwhile without coming live: shown at once, or offered while the user reads
@@ -464,7 +467,7 @@ export async function viewLogs(main, id) {
     linesCard));
   drawTime(); drawTools(); drawFoot();
 
-  let lost = false;
+  let lost = !S.live && renders > 1;       // (opened during a break; the first page of all opens while the stream connects)
   S.view = {
     onLog: (m) => {
       if (m.router_id !== id) return;
