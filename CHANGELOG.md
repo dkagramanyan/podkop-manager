@@ -3,6 +3,43 @@
 Versions are podkop-probe's (`probe.sh`); a release also carries
 podkop-agent and podkop-manager.
 
+## 1.72.0 — 2026-12-23
+
+A new Logs page (manager 0.59.0). Only the manager needs the update; the
+agent stays 0.40.0.
+
+**Errors that were hidden**
+- **A rule whose VPN is off or not connected shows its errors again** ("no
+  such network interface"). They were hidden as unimportant lines, so sites
+  did not open and the page did not say why. Lines already stored are
+  corrected once at the first start.
+- **Lines the manager missed** while it restarted or had no connection are
+  read from the router's own log buffer and stored with their own time. They
+  send no alerts and move no servers.
+
+**The new page**
+- **Problems** come first: what does not work in plain words ("The VPN is
+  switched off", "Sites of rule vpn_1 refuse the connection"), how many
+  times, since when and for which sites. What goes on now is shown in full,
+  what is over is one line that opens with a click. A button opens the page
+  where it can be fixed.
+- The same failure of a rule or a server is one problem with its sites
+  inside. **Show lines** shows exactly its lines, also new ones and in the
+  download.
+- One time for the whole page: last hour, 24 hours, 7 days, or your own.
+- Lines are easy to read: "a.example:443 via vpn_1: the VPN is not
+  connected". A click shows the whole line as the router wrote it, with a
+  Copy button. The same error within 5 minutes is one row with a count.
+- New lines no longer move what you are reading: while a row is open, text is
+  selected or you scrolled up, they wait below.
+- The page opens at the newest lines (it opened at the oldest) and fits a
+  phone. Download, the support report and "Read the router's log now" (was
+  "Load router buffer") are in the **More** menu.
+
+**API**: `GET /api/routers/{id}/logs/problems` replaces `/logs/summary`.
+`GET /logs` and `/logs.txt` accept `problem=<key>`. Rows and live messages
+have the new fields `short` and `problem`.
+
 ## 1.71.0 — 2026-12-22
 
 Fixes from a review against a router's log (agent 0.40.0, manager 0.58.0).
