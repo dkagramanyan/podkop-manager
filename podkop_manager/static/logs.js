@@ -48,7 +48,7 @@ const plainText = (r) => String(r.msg || "").replace(/^\[\d+ [\d.hms]+\] /, "");
 
 // the whole page (the report's moment is the only thing asked in a dialog)
 export async function viewLogs(main, id) {
-  // pick: the problem whose lines are shown {q, title, from, to: its time (no end: it goes on), level: the level to go back to}
+  // pick: the problem whose lines are shown {key, title, from, to: the time (no end: it goes on), when: its own time, level: the level to go back to}
   // buffer: the router's own log, read once {t, rows}, instead of the stored lines
   const f = { range: "24", from: "", to: "", q: "", pick: null, source: "", level: "all", noise: false, follow: true, buffer: null };
   const since = () => (f.range === "custom" ? secs(f.from) : Date.now() / 1000 - f.range * 3600);
@@ -61,43 +61,56 @@ export async function viewLogs(main, id) {
   const problems = h("div", { class: "problems" }, h("p", { class: "empty" }, "Looking for problems…"));
   const problemCount = h("span", { class: "small muted" });
   let found = null, askedProblems = 0, loadedAt = 0, soon = null, again = null, hovered = null, all = false;
-  const wide = new Set();      // the problems whose sites are all shown
+  const wide = new Set(), opened = new Set();      // the problems whose sites are all shown; the past ones that are open
+
+  const isNow = (p) => p.active && !until();
+  const top = () => Math.max(5, found.problems.filter(isNow).length);        // shown without "Show all": also every one that goes on
 
   const problemEl = (p, i) => {
-    const k = `${p.kind}|${p.q}`, names = Object.keys(p.names), shown = wide.has(k) ? names : names.slice(0, 3);
+    const k = p.key, names = Object.keys(p.names), shown = wide.has(k) ? names : names.slice(0, 3);
     const rest = names.length - shown.length;
-    const now = p.active && !until();
+    const now = isNow(p), open = now || opened.has(k);
     const [section, label] = FIX[p.page] || [];
     const worst = p.worst_hour && p.last - p.first > 7200 ? `, busiest hour ${midText(p.worst_hour.t)} (${p.worst_hour.count})` : "";
-    return h("li", { class: "problem", hidden: i > 4 && !all },
-      h("span", { class: `dot ${now ? "bad" : "gray"}` }),
-      h("div", { class: "col grow" },
-        h("div", {}, h("strong", {}, p.title), " ", now ? h("span", { class: "tag bad" }, "now") : until() ? null      // (a time that is over: all of it is past)
-          // (still switched off, only nobody opens its sites)
-          : h("span", { class: "tag past" }, p.title.startsWith("The VPN is ") ? "no new errors" : "past")),
+    const times = p.count === 1 ? "Once" : `${p.count} times`, when = between(p.first, p.last);
+    const title = [h("strong", {}, p.title), " ", now ? h("span", { class: "tag bad" }, "now") : until() ? null      // (a time that is over: all of it is past)
+      // (still switched off, only nobody opens its sites)
+      : h("span", { class: "tag past" }, p.title.startsWith("The VPN is ") ? "no new errors" : "past")];
+    const dot = h("span", { class: `dot ${now ? "bad" : "gray"}` });
+    return h("li", { hidden: i >= top() && !all },
+      // one that is over is one line, a button that opens the rest
+      now ? null : h("button", { type: "button", class: "problem-line", "aria-expanded": String(open), "data-at": `open ${k}`,
+        onclick: () => { if (!opened.delete(k)) opened.add(k); drawProblems(); } },
+      dot, h("span", {}, title), open ? null : h("span", { class: "small muted when" }, `${times}, ${when}`), icon("down", 14)),
+      open ? h("div", { class: "problem" }, now ? dot : null, h("div", { class: "col grow" },
+        now ? h("div", {}, title) : null,
         p.detail ? h("span", { class: "small" }, p.detail) : null,
-        h("span", { class: "small muted" }, `${p.count === 1 ? "Once" : `${p.count} times`}${p.udp ? ` (${p.udp} of them UDP)` : ""}, ${between(p.first, p.last)}${worst}`,
+        h("span", { class: "small muted" }, `${times}${p.udp ? ` (${p.udp} of them UDP)` : ""}, ${when}${worst}`,
           names.length ? `. ${names.length === 1 ? "Site" : "Sites"}: ${shown.join(", ")}` : null,
           rest ? [" ", h("button", { type: "button", class: "link-btn", "data-at": `names ${k}`, onclick: () => { wide.add(k); drawProblems(); } },
             // (the server names ten at most)
             `and ${names.length >= 10 ? "at least " : ""}${rest} more`)] : null)),
       h("div", { class: "row" },
         h("button", { type: "button", class: "btn sm", "data-at": `lines ${k}`, "aria-label": `Show lines: ${p.title}`, onclick: () => pickProblem(p) }, "Show lines"),
-        section ? h("a", { class: "btn sm", "data-at": `fix ${k}`, href: `#/r/${id}/${section}${section === "rules" && p.rule ? `/${p.rule}` : ""}` }, label) : null));
+        section ? h("a", { class: "btn sm", "data-at": `fix ${k}`, href: `#/r/${id}/${section}${section === "rules" && p.rule ? `/${p.rule}` : ""}` }, label) : null)) : null);
   };
 
   function drawProblems() {
     const at = problems.contains(document.activeElement) ? document.activeElement.dataset.at : null;
-    const list = found.problems, now = list.filter((p) => p.active).length;
+    const list = found.problems, now = list.filter(isNow).length;
     const moves = Object.entries(found.switches || {});
-    problemCount.textContent = !list.length ? "" : `${list.length} in this time${now && !until() ? `, ${now} now` : ""}`;
+    problemCount.textContent = !list.length ? "" : `${list.length} in this time${now ? `, ${now} now` : ""}`;
     put(problems,
       list.length ? h("ul", {}, list.map(problemEl)) : h("p", { class: "no-problems" }, icon("check", 16, { stroke: "var(--ok-dot)", width: 2 }), "No problems in this time"),
-      list.length > 5 ? h("div", { class: "problems-more" }, h("button", { type: "button", class: "link-btn", "data-at": "all", "aria-expanded": String(all),
-        onclick: () => { all = !all; drawProblems(); } }, all ? "Show the first 5" : `Show all ${list.length}`)) : null,
+      list.length > top() ? h("div", { class: "problems-more" }, h("button", { type: "button", class: "link-btn", "data-at": "all", "aria-expanded": String(all),
+        onclick: () => { all = !all; drawProblems(); } }, all ? `Show the first ${top()}` : `Show all ${list.length}`)) : null,
       moves.length ? h("p", { class: "problems-more xs muted" }, "Automatic server changes (URLTest): ",
         moves.map(([rule, n]) => `${rule} ${n === 1 ? "once" : `${n} times`}`).join(", ")) : null);
-    if (at) { const el = [...problems.querySelectorAll("[data-at]")].find((x) => x.dataset.at === at); if (el) el.focus({ preventScroll: true }); }
+    if (at) {
+      const find = (v) => [...problems.querySelectorAll("[data-at]")].find((x) => x.dataset.at === v);
+      const el = find(at) || find(at.replace(/^\w+/, "open"));       // (it is over now, and folded)
+      if (el) el.focus({ preventScroll: true });
+    }
   }
 
   // quiet: a reload that nobody asked for. It waits while a button of the card is under the pointer
@@ -120,7 +133,7 @@ export async function viewLogs(main, id) {
     }
     if (mine !== askedProblems || left) return;       // a slower, older answer must not replace a newer one
     const draw = () => {
-      if (quiet && problems.querySelector("button:hover, a:hover")) { hovered = setTimeout(draw, 1500); return; }
+      if (quiet && problems.querySelector("button:not(.problem-line):hover, a:hover")) { hovered = setTimeout(draw, 1500); return; }
       found = data;
       problems.classList.remove("stale");
       drawProblems();
@@ -136,7 +149,7 @@ export async function viewLogs(main, id) {
     h("div", { class: "row" }, h("button", { type: "button", class: "btn sm", onclick: retry }, "Try again")));
 
   const pickProblem = (p) => {
-    f.pick = { q: p.q, title: p.title, from: p.first, to: p.active ? null : p.last, level: f.pick ? f.pick.level : f.level };
+    f.pick = { key: p.key, title: p.title, from: found.since, to: p.active ? null : p.last, when: between(p.first, p.last), level: f.pick ? f.pick.level : f.level };
     Object.assign(f, { q: "", source: "", level: "warn", buffer: null });
     drawTools(); load();
     linesCard.scrollIntoView({ block: "start" });
@@ -160,9 +173,10 @@ export async function viewLogs(main, id) {
   let unseen = 0;              // new rows below, while the user reads
   let rows = new Map(), last = null, day = "";        // key: its newest row; the row at the end; the end's date
 
+  // (the server says of each line which problem it belongs to. A problem has as many lines as its count, except failed DNS
+  // lookups: sing-box writes one line for several of them, "15 more exchanges failed in 10s")
   const matches = (r) => (!f.source || r.source === f.source) && levels().includes(r.level)
-    && (!text() || r.line.toLowerCase().includes(text().toLowerCase()));
-  const text = () => (f.pick ? f.pick.q : f.q);
+    && (!f.pick || r.problem === f.pick.key) && (!f.q || r.line.toLowerCase().includes(f.q.toLowerCase()));
   const isOpen = (el) => el.firstChild.getAttribute("aria-expanded") === "true";
   const atEnd = () => box.scrollHeight - box.scrollTop - box.clientHeight < 30;
   // a new line must not move what is being read
@@ -247,13 +261,13 @@ export async function viewLogs(main, id) {
     const all = document.createDocumentFragment();
     // (lines read later from the router's own log have an earlier time)
     for (const r of list.sort((a, b) => a.t - b.t)) add(r, all);
-    put(lines, list.length ? all : h("p", { class: "empty" }, text() || f.source || f.level !== "all" ? "No line matches these filters."
+    put(lines, list.length ? all : h("p", { class: "empty" }, f.pick || f.q || f.source || f.level !== "all" ? "No line matches these filters."
       : f.buffer ? "The router's log is empty." : `No lines in this time.${linesUntil() ? "" : " New lines arrive while the router is connected."}`));
     if (last) tabStop(last.el.firstChild);
     toEnd();
   };
   const query = () => {
-    const qs = new URLSearchParams({ q: text(), source: f.source, level: levels().join(",") });
+    const qs = new URLSearchParams({ q: f.q, problem: f.pick ? f.pick.key : "", source: f.source, level: levels().join(",") });
     const start = f.pick ? f.pick.from : since();
     if (start) qs.set("since", String(start));
     // (without an end the server gives the first lines from the start on, not the newest: an end after
@@ -379,7 +393,7 @@ export async function viewLogs(main, id) {
     source.value = f.source;
     segIn(levelSlot, [["all", "All"], ["warn", "Warnings"], ["error", "Errors"]], f.level, (v) => { f.level = v; drawTools(); load(); }, { label: "Level", small: true });
     put(chips,
-      f.pick ? chip(`Lines about: ${f.pick.title}${f.pick.to ? `, ${between(f.pick.from, f.pick.to)}` : ""}`, "Show all lines again", unpick) : null,
+      f.pick ? chip(`Lines about: ${f.pick.title}${f.pick.to ? `, ${f.pick.when}` : ""}`, "Show all lines again", unpick) : null,
       f.buffer ? chip(`The router's own log, read at ${hhmm(new Date(f.buffer.t * 1000))}`, "Back to the stored lines", () => { f.buffer = null; }) : null);
     chips.hidden = !chips.firstChild;
   };

@@ -17,23 +17,23 @@ from test_browser import DB, ROOT, TestHub, _serve  # noqa: E402
 WHY = "the VPN is not connected"
 
 
-def problem(title, q, *, ago=3600, last=1800, count=5, active=False, names=(), **more):
+def problem(title, key, *, ago=3600, last=1800, count=5, active=False, names=(), **more):
     now = time.time()
     return {"kind": "other", "title": title, "detail": "", "rule": None, "tag": None, "server": None, "count": count,
             "first": now - ago, "last": now - last, "active": active, "names": {n: 1 for n in names}, "worst_hour": None,
-            "udp": 0, "q": q, "page": None, **more}
+            "key": key, "udp": 0, "page": None, **more}
 
 
 VPN_OFF = dict(kind="vpn", detail="Sites of rule vpn_1 do not open.", rule="vpn_1", page="vpn", last=5, active=True, count=399)
 
 
-def line(t, what=None, *, via="vpn_1", why=WHY, level="error", source="sing-box", msg=None):
+def line(t, what=None, *, via="vpn_1", why=WHY, level="error", source="sing-box", msg=None, problem=None):
     """A row of GET /logs; what: a failed connection, msg: a line without a short text."""
     msg = msg or f"[{int(t * 10) % 100000} 5.0s] connection: open connection to {what} using outbound/direct[{via}-out]: no such network interface"
     clock = time.localtime(t)
     return {"router_id": 1, "t": t, "source": source, "level": level, "time": time.strftime("%H:%M:%S", clock), "msg": msg,
             "line": f"{time.strftime('%a %b %d %H:%M:%S %Y', clock)} daemon.err {source}[1]: {msg}",
-            "short": {"what": what, "via": via, "why": why} if what else None}
+            "short": {"what": what, "via": via, "why": why} if what else None, "problem": problem or (f"vpn|{via}" if what else None)}
 
 
 class LoopHub(TestHub):
@@ -73,7 +73,7 @@ class Logs:
     def __init__(self, web, rows=(), problems=(), switches=None, **view):
         self.browser, state, self.base, self.hub = web
         self.rows, self.problems, self.switches = list(rows), list(problems), switches or {}
-        self.asked, self.asked_problems, self.errors = [], [], []
+        self.asked, self.asked_problems, self.answers, self.errors = [], [], [], []
         self.context = self.browser.new_context(storage_state=state, locale="en-US", **view)
         self.page = self.context.new_page()
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
@@ -89,11 +89,12 @@ class Logs:
             route.fulfill(json=body)
 
     def lines(self, q):
-        return [r for r in self.rows if q.get("q", "").lower() in r["line"].lower() and r["level"] in q["level"].split(",")]
+        return [r for r in self.rows if q.get("problem") in (None, r["problem"]) and q.get("q", "").lower() in r["line"].lower() and r["level"] in q["level"].split(",")]
 
     def found(self, q):
         now = time.time()
-        return {"since": now - 86400, "until": now, "lines": 1, "problems": self.problems, "switches": self.switches}
+        self.answers.append({"since": now - 86400, "until": now, "lines": 1, "problems": self.problems, "switches": self.switches})
+        return self.answers[-1]
 
     def open(self):
         self.page.goto(f"{self.base}/#/r/1/logs")
@@ -133,8 +134,8 @@ def test_the_problems_come_first_and_lead_to_their_lines_and_page(logs):
     names = [f"n{i}.example" for i in range(10)]
     many = [problem(f"Problem {i}", f"p{i}") for i in range(4)]
     x = logs([line(now - 60, "a.example:443"), line(now - 50, msg="strict guard: 3 domains", level="info", source="agent")],
-             [problem("The VPN is switched off", "vpn_1-", names=names, **VPN_OFF),
-              problem("Server Oslo does not answer", "main-4-out", count=1, udp=1, page="rules", rule="main"), *many],
+             [problem("The VPN is switched off", "vpn|vpn_1", names=names, **VPN_OFF),
+              problem("Server Oslo does not answer", "open|main-4-out|do not answer", count=1, udp=1, page="rules", rule="main"), *many],
              {"main": 16, "video": 1})
     page = x.open()
     card = page.locator("section[aria-label=Problems]")
@@ -145,49 +146,133 @@ def test_the_problems_come_first_and_lead_to_their_lines_and_page(logs):
     expect(first).to_contain_text("399 times, ")
     expect(first).to_contain_text("Sites: n0.example, n1.example, n2.example and at least 7 more")
     expect(first.locator(".dot.bad")).to_have_count(1)
-    expect(card.locator(".problem").nth(1)).to_contain_text("past")
-    expect(card.locator(".problem").nth(1)).to_contain_text("Once (1 of them UDP), ")
+    # the others are over: one line each, what and when, that opens to the rest
+    lines = card.locator(".problem-line")
+    expect(lines).to_have_count(5)
+    assert re.fullmatch(r"Server Oslo does not answer past\s*Once, (today|yesterday) .*", lines.first.inner_text().replace("\n", " ")), lines.first.inner_text()
+    expect(card.locator(".problem")).to_have_count(1)
+    lines.first.click()
+    expect(lines.first).to_have_attribute("aria-expanded", "true")
+    past = card.locator("li").nth(1)
+    expect(past.locator(".problem")).to_contain_text("Once (1 of them UDP), ")
+    expect(past.locator(".problem >> text=Show lines")).to_be_visible()
     first.locator("text=and at least 7 more").click()
     expect(first).to_contain_text("n9.example")
     # the page where it is fixed
     assert first.locator("a:has-text('Open VPN')").get_attribute("href") == "#/r/1/vpn"
     assert card.locator("a:has-text('Open Rules')").get_attribute("href") == "#/r/1/rules/main"
     # five, then all of them
-    expect(card.locator(".problem:visible")).to_have_count(5)
+    expect(card.locator("li:visible")).to_have_count(5)
     card.locator("text=Show all 6").click()
-    expect(card.locator(".problem:visible")).to_have_count(6)
+    expect(card.locator("li:visible")).to_have_count(6)
     expect(card).to_contain_text("Automatic server changes (URLTest): main 16 times, video once")
     # its lines, and back
     page.click("#main .seg >> text=Errors")
     first.locator("text=Show lines").click()
     expect(page.locator(".chip")).to_contain_text("Lines about: The VPN is switched off")
     page.wait_for_function("document.querySelectorAll('.logline').length === 1")
-    assert x.asked[-1]["q"] == "vpn_1-" and x.asked[-1]["level"] == "warn,error"
+    assert x.asked[-1]["problem"] == "vpn|vpn_1" and x.asked[-1]["level"] == "warn,error" and "q" not in x.asked[-1]
     page.click("[aria-label='Show all lines again']")
     expect(page.locator(".chip")).to_have_count(0)
     expect(page.locator("#main .seg button[aria-pressed=true]").last).to_have_text("Errors")
-    assert "q" not in x.asked[-1] and x.asked[-1]["level"] == "error"
-    # the lines of its own time: from its first one on while it goes on, else to its last one
-    vpn, past = x.problems[0], x.problems[1]
+    assert "problem" not in x.asked[-1] and x.asked[-1]["level"] == "error"
+    # the lines of the time its count is of: with new ones while it goes on, else to its last one
+    since = x.answers[-1]["since"]
     first.locator("text=Show lines").click()
     page.wait_for_function("!document.querySelector('.logbox.stale')")
-    assert float(x.asked[-1]["since"]) == vpn["first"] and float(x.asked[-1]["until"]) > now + 3600
+    assert float(x.asked[-1]["since"]) == since and float(x.asked[-1]["until"]) > now + 3600
     card.locator("text=Show lines").nth(1).click()
     expect(page.locator(".chip")).to_contain_text("Lines about: Server Oslo does not answer, ")
     page.wait_for_function("!document.querySelector('.logbox.stale')")
-    assert (float(x.asked[-1]["since"]), float(x.asked[-1]["until"])) == (past["first"], past["last"])
+    assert (float(x.asked[-1]["since"]), float(x.asked[-1]["until"])) == (since, x.problems[1]["last"])
     expect(page.locator(".live").last).to_be_hidden()
-    x.problems[2] |= {"kind": "vpn", "title": "The VPN is switched off"}       # still, but nobody opens its sites
+    x.problems[2] |= {"title": "The VPN is switched off"}       # still, but nobody opens its sites
     # another time for the page ends it
     page.click("text=7 days")
     expect(page.locator(".chip")).to_have_count(0)
     page.wait_for_function("!document.querySelector('.logbox.stale')")
-    assert "q" not in x.asked[-1] and x.asked[-1]["level"] == "error"
-    expect(card.locator(".problem").nth(2)).to_contain_text("The VPN is switched off no new errors")
+    assert "problem" not in x.asked[-1] and x.asked[-1]["level"] == "error"
+    expect(lines.nth(1)).to_contain_text("The VPN is switched off no new errors")
     # nothing is "now" in a time that is over
     page.click("text=Custom")
     page.fill("#log-to", "2026-01-02T05:00")
     expect(card.locator(".tag, .dot.bad")).to_have_count(0)
+    expect(lines).to_have_count(6)
+
+
+def in_sight(page, selector):
+    """Is the element's top on the screen, not covered, without any scrolling?"""
+    return page.evaluate("""(s) => { const e = document.querySelector(s), r = e.getBoundingClientRect(), at = document.elementFromPoint(r.x + 5, r.y + r.height / 2);
+        return scrollY === 0 && r.top >= 0 && r.bottom <= innerHeight && !!at && e.contains(at); }""", selector)
+
+
+def test_the_first_lines_are_in_sight(logs):
+    now = time.time()
+    x = logs([line(now - 90, "a.example:443"), line(now - 80, "b.example:443", why="no answer in time")],
+             [problem("The VPN is switched off", "vpn|vpn_1", names=["a.example"], **VPN_OFF),
+              *(problem(f"Server City {i} of rule main does not answer", f"p{i}", names=["b.example"], detail="Some sites of rule main did not open.") for i in range(9))],
+             {"main": 16}, viewport={"width": 1280, "height": 1000})
+    page = x.open()
+    expect(page.locator("text=Show all 10")).to_be_visible()
+    assert in_sight(page, ".logline") and in_sight(page, ".logline:last-child")
+    assert page.locator(".logline").first.bounding_box()["y"] < 700
+    assert all(b["height"] < 45 for b in (e.bounding_box() for e in page.locator(".problem-line:visible").all()))
+
+
+def test_a_past_problem_opens_with_the_keys_and_stays_open(logs):
+    x = logs([line(time.time() - 90, "a.example:443")], [problem("The VPN is switched off", "vpn|vpn_1", **VPN_OFF),
+              problem("One", "p1", names=["one.example"], page="usage"), problem("Two", "p2", names=["two.example"])])
+    page = x.open()
+    one, two = page.locator(".problem-line").first, page.locator(".problem-line").last
+    page.locator("a:has-text('Open VPN')").focus()
+    page.keyboard.press("Tab")
+    expect(one).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(one).to_have_attribute("aria-expanded", "true")
+    expect(one).to_be_focused()
+    expect(page.locator(".problems")).to_contain_text("Site: one.example")
+    expect(two).to_have_attribute("aria-expanded", "false")
+    # newer problems: it is still open and has the focus, and so has one that is over now
+    x.problems[1]["count"] = 6
+    x.say(type="logs_filled", count=1)
+    expect(page.locator(".problems")).to_contain_text("6 times, ")
+    expect(one).to_have_attribute("aria-expanded", "true")
+    expect(one).to_be_focused()
+    page.locator("[aria-label='Show lines: The VPN is switched off']").focus()
+    x.problems[0]["active"] = False
+    x.say(type="logs_filled", count=1)
+    expect(page.locator(".problem-line")).to_have_count(3)
+    expect(one).to_be_focused()
+    expect(one).to_have_attribute("aria-expanded", "false")
+    page.keyboard.press("Tab")
+    page.keyboard.press("Tab")              # over the next line, to the button of the open one
+    expect(page.locator("[aria-label='Show lines: One']")).to_be_focused()
+
+
+def test_every_problem_that_goes_on_is_shown(logs):
+    page = logs(problems=[problem(f"P{i}", f"p{i}", active=i < 7, last=5) for i in range(9)]).open()
+    expect(page.locator("li .problem:visible")).to_have_count(7)
+    expect(page.locator(".problem-line:visible")).to_have_count(0)
+    page.click("text=Show all 9")
+    expect(page.locator(".problem-line:visible")).to_have_count(2)
+    page.click("text=Show the first 7")
+    expect(page.locator(".problem-line:visible")).to_have_count(0)
+
+
+def test_show_lines_is_only_the_problems_lines(logs):
+    now = time.time()
+    x = logs([line(now - 90, "a.example:443"), line(now - 80, "a.example:444", why="the connection was refused", problem="open|vpn_1|refuse the connection"),
+              line(now - 70, msg="dns: no provider DNS fallback for server vpn_1-domain-resolver", level="warn")],
+             [problem("The VPN is switched off", "vpn|vpn_1", **VPN_OFF)])
+    page = x.open()
+    expect(page.locator(".logline")).to_have_count(3)
+    page.click("text=Show lines")
+    expect(page.locator(".chip")).to_be_visible()
+    expect(page.locator(".logline")).to_have_count(1)
+    x.say(**line(now - 2, "a.example:445", why="the connection was refused", problem="open|vpn_1|refuse the connection"))
+    x.say(**line(now - 1, "c.example:443"))
+    expect(page.locator(".logline")).to_have_count(2)
+    assert texts(page) == [f"a.example:443 via vpn_1: {WHY}", f"c.example:443 via vpn_1: {WHY}"]
 
 
 def test_no_problems_is_one_calm_line(logs):
@@ -259,11 +344,11 @@ def test_a_slow_answer_does_not_replace_a_newer_one(logs):
             route.fulfill(json=body)
     x.problems = [problem(f"Old {i}", f"o{i}") for i in range(6)]
     page = x.open()
-    expect(page.locator(".problem:visible")).to_have_count(5)
+    expect(page.locator(".problems li:visible")).to_have_count(5)
     page.route(re.compile(r"/logs(\?|/problems)"), slow)
     page.click("text=Last hour")
     page.click("text=Show all 6")                    # what is still shown works meanwhile
-    expect(page.locator(".problem:visible")).to_have_count(6)
+    expect(page.locator(".problems li:visible")).to_have_count(6)
     page.click("text=7 days")
     expect(page.locator(".loglines")).to_contain_text("week.example")
     assert len(held) == 2
@@ -465,7 +550,7 @@ def test_filled_lines_load_problems_and_lines_again(logs):
     page = x.open()
     expect(page.locator(".no-problems")).to_be_visible()
     x.rows.append(line(now - 7000, "missed.example:443"))
-    x.problems.append(problem("The VPN was switched off", "vpn_1-"))
+    x.problems.append(problem("The VPN was switched off", "vpn|vpn_1"))
     x.say(type="logs_filled", router_id=2)                 # another router's
     x.say(type="logs_filled", count=1)
     expect(page.locator(".problems")).to_contain_text("The VPN was switched off")
@@ -506,7 +591,7 @@ def test_live_errors_load_the_problems_at_most_every_30_seconds(logs):
     # no line for a while: "now" ends without one
     x.problems[0] = problem("New", "a.example")
     page.clock.run_for(61000)
-    expect(page.locator(".problem")).to_contain_text("past")
+    expect(page.locator(".problem-line")).to_contain_text("past")
     assert len(x.asked_problems) == 3
     page.clock.run_for(120000)
     assert len(x.asked_problems) == 3
@@ -518,7 +603,7 @@ def test_a_phone_needs_no_sideways_scrolling(logs):
     now = time.time()
     long = "a-very-long-name-of-a-host-without-any-space-in-it." * 3 + "example:443"
     x = logs([line(now - 60, long), line(now - 50, msg="x" * 400, level="info", source="podkop")],
-             [problem("The VPN is switched off", "vpn_1-", names=[long, "b.example"], **VPN_OFF)],
+             [problem("The VPN is switched off", "vpn|vpn_1", names=[long, "b.example"], **VPN_OFF), problem(f"podkop: {long} failed", "p", names=[long], page="usage")],
              viewport={"width": 390, "height": 844}, color_scheme="dark")
     page = x.open()
     wide = lambda: page.evaluate("Math.max(document.documentElement.scrollWidth, document.querySelector('.logbox').scrollWidth)")  # noqa: E731
@@ -527,7 +612,9 @@ def test_a_phone_needs_no_sideways_scrolling(logs):
     page.locator(".loghead").first.click()
     page.locator(".loghead").last.click()
     expect(page.locator(".logfull")).to_have_count(2)
-    page.click("text=Show lines")
+    page.click(".problem-line")
+    expect(page.locator(".problem")).to_have_count(2)
+    page.locator("text=Show lines").last.click()
     expect(page.locator(".chip")).to_be_visible()
     page.click("button:has-text('More')")
     expect(page.locator("#log-menu")).to_be_visible()
@@ -546,7 +633,8 @@ def test_the_page_and_the_server_together(web):
                      f"open connection to s{i % 2}.example.com:443 using outbound/direct[vpn_1-out]: lookup s.example.com: "
                      "dial udp 192.0.2.60:53: route ip+net : no such network interface")
     hub.db.add_event(1, "vpn", {"enabled": False}, t=now - 600)
-    hub.db.add_logs(1, [(now - 5000, raw(-4900).replace("no such network interface", "i/o timeout"), "sing-box", "error")])
+    other = [raw(i).replace("dial udp 192.0.2.60:53: route ip+net : no such network interface", why) for i, why in ((-4900, "i/o timeout"), (20, "NXDOMAIN"))]
+    hub.db.add_logs(1, [(now - 5000, other[0], "sing-box", "error"), (now - 80, other[1], "sing-box", "error")])
     rt = hub.get(1)
 
     def live():
@@ -575,7 +663,7 @@ def test_the_page_and_the_server_together(web):
         expect(first).to_contain_text("Sites: s0.example.com, s1.example.com")
         expect(first.locator("a")).to_have_attribute("href", "#/r/1/vpn")
         first.locator("text=Show lines").click()
-        expect(page.locator(".logline")).to_have_count(2)          # the earlier error of this rule is another problem
+        expect(page.locator(".logline")).to_have_count(2)          # the other errors of this rule are other problems
         assert sum(int(x[1:]) for x in page.locator(".logline .pill").all_inner_texts()) == 91
         assert errors == []
     finally:

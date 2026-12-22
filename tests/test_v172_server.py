@@ -3,6 +3,7 @@ in plain words, messages for reading, and the lines the manager missed."""
 import asyncio
 import datetime as dt
 import json
+import re
 import time
 
 import pytest
@@ -85,9 +86,15 @@ def _problems(lines, events=(), now=T + 100, config=CFG):
     rows = [x if isinstance(x, tuple) else (T + i, x) for i, x in enumerate(lines)]
     rows = [{"t": t, "line": x, "level": podkop.parse_log(x)["level"]} for t, x in rows]
     out = reliability.log_problems(rows, config, [{"t": t, "type": typ, "data": d} for t, typ, d in events], now)
-    for p in out:         # its q finds at least its lines
-        assert p["kind"] == "dns_name" or sum(p["q"] in r["line"] for r in rows) >= p["count"], p
+    for p in out:         # its key selects exactly its lines (a burst of DNS failures is one line for many)
+        assert p["kind"] == "dns_name" or sum(_key(r["line"]) == p["key"] for r in rows) == p["count"], p
+        assert not re.search(r"[#\0*]|outbound|dial tcp", p["title"]), p["title"]
+    assert len({p["title"] for p in out}) == len(out) == len({p["key"] for p in out}), [p["title"] for p in out]
     return out
+
+
+def _key(line):
+    return reliability.problem_key(podkop.parse_log(line))
 
 
 def test_a_vpn_that_is_off_is_one_problem():
@@ -95,7 +102,7 @@ def test_a_vpn_that_is_off_is_one_problem():
     (p,) = _problems(lines, [(T - 900, "vpn", {"enabled": False})])
     assert p == {"kind": "vpn", "title": "The VPN is switched off", "detail": "Sites of rule vpn_1 do not open.", "rule": "vpn_1",
                  "tag": None, "server": None, "count": 5, "first": T, "last": T + 4, "active": True,
-                 "names": {"a.example.com": 4, "b.example.com": 1}, "worst_hour": {"t": T, "count": 5}, "udp": 0, "q": "vpn_1-", "page": "vpn"}
+                 "names": {"a.example.com": 4, "b.example.com": 1}, "worst_hour": {"t": T, "count": 5}, "udp": 0, "key": "vpn|vpn_1", "page": "vpn"}
 
 
 ON, OFF = ("vpn", {"enabled": True}), ("vpn", {"enabled": False})
@@ -124,7 +131,12 @@ def test_the_title_says_what_the_vpns_events_say(events, now, title, active):
 
 def test_another_vpn_is_not_the_managers():
     (p,) = _problems([VPN_OPEN.replace("vpn_1", "wg").format("a.example.com")], [(T - 900, *OFF)])
-    assert (p["rule"], p["title"], p["q"], p["page"]) == ("wg", "The VPN is not connected", "wg-", "rules")
+    assert (p["rule"], p["title"], p["key"], p["page"]) == ("wg", "The VPN is not connected", "vpn|wg", "rules")
+
+
+def test_two_rules_with_a_vpn_that_is_off_are_two_problems():
+    got = _problems([VPN_OPEN.format("a.example.com"), VPN_OPEN.replace("vpn_1", "vpn_2").format("a.example.com")], [(T - 900, *OFF)])
+    assert [p["title"] for p in got] == ["The VPN is switched off (rule vpn_1)", "The VPN is switched off (rule vpn_2)"]
 
 
 def test_failures_per_server_name_the_rule_they_belong_to():
@@ -137,24 +149,33 @@ def test_failures_per_server_name_the_rule_they_belong_to():
     assert [(p["kind"], p["rule"], p["tag"], p["server"], p["count"], p["udp"], p["active"], p["page"]) for p in got] == [
         ("server", "main", "main-2-out", "City 2", 3, 2, True, "usage"), ("server", "main", "main-1-out", "City 1", 5, 0, False, "usage"),
         ("server", "one", "one-out", "Only", 1, 0, False, "usage"), ("server", "vpn_1", None, None, 1, 0, False, "vpn")]
-    assert got[0]["title"] == "Connections through server City 2 failed" and got[3]["title"] == "Connections through the VPN failed"
+    assert got[0]["title"] == "Server City 2 of rule main does not answer" and got[3]["title"] == "Sites of rule vpn_1 refuse the connection"
     assert got[0]["detail"] == "Some sites of rules main, meta did not open."          # meta sends through main's servers
-    assert got[1]["worst_hour"] == {"t": T, "count": 5} and got[1]["names"] == {"a.example.com": 5} and got[1]["q"] == "main-1-out"
+    assert got[1]["worst_hour"] == {"t": T, "count": 5} and got[1]["names"] == {"a.example.com": 5}
     assert got[3]["names"] == {"192.0.2.7": 1}
     # the router's settings are not read yet: the tag is the name
     (p,) = _problems([lines[0]], config={})
-    assert (p["rule"], p["tag"], p["server"], p["title"]) == ("main", "main-1-out", None, "Connections through server main-1-out failed")
+    assert (p["rule"], p["tag"], p["server"], p["title"]) == ("main", "main-1-out", None, "Server main-1-out of rule main does not answer")
 
 
 def test_names_without_a_dns_answer():
     a, b = "a.example.com", "b.example.com"
     names, server = _problems([ONE.format(a), MORE.format(15, a), ONE.format(b), PAUSED, PAUSED])
-    assert (names["kind"], names["title"], names["count"], names["names"]) == ("dns_name", "No DNS answer for 2 site names", 17, {a: 16, b: 1})
+    assert (names["kind"], names["title"], names["count"], names["names"]) == ("dns_name", "No DNS answer for site names", 17, {a: 16, b: 1})
     assert (server["kind"], server["title"], server["count"]) == ("dns_server", "The DNS server and the provider's DNS did not answer", 2)
-    assert server["q"] in PAUSED and server["q"] in DOWN and server["q"] not in ONE + MORE
-    assert _problems([ONE.format(a)])[0]["title"] == "No DNS answer for a.example.com"
+    # another cause, and another DNS server, are other problems
+    refused = ONE.replace("context deadline exceeded", "read udp 192.0.2.1:5->192.0.2.2:53: read: connection refused")
+    assert [p["title"] for p in _problems([ONE.format(a), refused.format(a), ONE.format(a).replace("dns-server", "other"), PAUSED.replace("dns-server", "other"), PAUSED])] == [
+        "No DNS answer for site names", "No DNS answer for site names: the connection was refused", "No DNS answer for site names (DNS server other)",
+        "The DNS server other and the provider's DNS did not answer", "The DNS server and the provider's DNS did not answer"]
     (p,) = _problems([ONE.format(a).replace("dns-server", "vpn_1-domain-resolver")])       # the VPN is up, its DNS server silent
     assert (p["kind"], p["rule"], p["page"]) == ("dns_name", "vpn_1", "rules")
+    assert p["title"] == "No DNS answer for site names of rule vpn_1"
+
+
+def test_a_failed_lookup_in_another_programs_line_is_its_text():
+    (p,) = _problems([ONE.format("a.example.com").replace("sing-box[1]", "podkop-engine")])
+    assert (p["kind"], p["title"]) == ("other", "engine: dns: server dns-server: exchange failed for a.example.com. IN A: context deadline exceeded")
 
 
 def test_a_dns_server_that_failed_itself():
@@ -170,7 +191,7 @@ def test_other_errors_are_grouped_by_their_text():
               SB + "WARN[0000] outbound/urltest[main-urltest-out]: switched from outbound main-1-out to main-2-out"]        # no error
     got = _problems(lines)
     assert [(p["kind"], p["title"], p["count"], p["page"]) for p in got] == [
-        ("other", "Direct connections failed: no answer in time", 3, None), ("other", "podkop: Lists update failed", 1, None),
+        ("other", "Sites opened directly do not answer", 3, None), ("other", "podkop: Lists update failed", 1, None),
         ("other", "OpenVPN: TLS Error: TLS handshake failed", 1, "vpn")]
     assert got[0]["names"] == {f"s{i}.example.com": 1 for i in range(3)}
     many = [f"Tue Dec 22 15:23:14 2026 user.notice podkop: [error] {'x' * i} broke" for i in range(1, 15)]
@@ -180,18 +201,58 @@ def test_other_errors_are_grouped_by_their_text():
 def test_connections_that_were_cut_are_one_problem():
     cut = SB + "ERROR[0000] [{} 5m2s] connection: connection {} closed: {}"
     lost, other = "http2: client connection lost", "http2: server sent GOAWAY and closed the connection; LastStreamID={}, ErrCode=NO_ERROR"
-    (p,) = _problems([cut.format(1, "download", lost), cut.format(2, "upload", lost), cut.format(3, "download", other.format(7))])
-    assert (p["title"], p["detail"], p["count"], p["q"]) == (
-        "Open connections were cut", "The most common reason: the connection was lost.", 3, "closed:")
-    (p,) = _problems([cut.format(1, "download", lost)])
-    assert (p["title"], p["detail"]) == ("Open connections were cut: the connection was lost", "")
+    lines = [cut.format(1, "download", lost), cut.format(2, "upload", lost), cut.format(3, "download", other.format(7))]
+    (p,) = _problems(lines)
+    assert (p["title"], p["detail"], p["count"]) == ("Open connections were cut", "The most common reason: the connection was lost.", 3)
+    (p,) = _problems(lines[:1])
+    assert (p["title"], p["detail"]) == ("Open connections were cut", "The reason: the connection was lost.")
+    # the line says which server or rule it was: a problem of its own
+    more = [lines[0] + f" | request destination=a.example.com:443 outbound={tag}" for tag in ("main-1-out", "vpn_1-out", "direct-out")]
+    assert [p["title"] for p in _problems(lines + more)] == [
+        "Open connections were cut", "Open connections through server City 1 of rule main were cut", "Open connections of rule vpn_1 were cut",
+        "Open direct connections were cut"]
 
 
-def test_the_text_that_finds_a_problems_lines_finds_few_others():
-    lines = [SERVER.format("a.example.com", "main-1-out", "a.example.com")] * 5
-    lines += [DIRECT + "lookup a.example.com: NXDOMAIN", DIRECT + "dial tcp 192.0.2.1:443: connect: connection refused"]
-    found = {p["title"]: p["q"] for p in _problems(lines) if p["kind"] == "other"}
-    assert len(found) == 2 and all(sum(q in x for x in lines) == 1 for q in found.values()), found
+SITE = SB + "ERROR[0000] [{} 5ms] connection: open connection to {}:{} using outbound/direct[{}-out]: {}"
+REFUSED = "dial tcp 192.0.2.{0}:{0}: connect: connection refused"
+
+
+@pytest.mark.parametrize("reason,title", [
+    (REFUSED, "Sites of rule vpn_1 refuse the connection"),
+    ("dial tcp 192.0.2.{0}:443: i/o timeout", "Sites of rule vpn_1 do not answer"),
+    ("read tcp 192.0.2.1:{0}->192.0.2.2:443: read: connection reset by peer", "Sites of rule vpn_1 break off the connection"),
+    ("dial tcp 192.0.2.{0}:443: connect: no route to host", "Sites of rule vpn_1 cannot be reached"),
+    ("lookup s{0}.example.com: NXDOMAIN", "Sites of rule vpn_1 have no address"),
+    ("lookup s{0}.example.com: context deadline exceeded", "Sites of rule vpn_1 do not open: no DNS answer in time"),
+    # no known reason: its own text, without the addresses in front of it
+    ("dial tcp 192.0.2.{0}:443: connect: something {0} new", "Sites of rule vpn_1 do not open: something 4 new"),
+])
+def test_one_kind_of_failure_is_one_problem_with_a_readable_title(reason, title):
+    (p,) = _problems([SITE.format(i, f"s{i}.example.com", 440 + i, "vpn_1", reason.format(i)) for i in range(5)])
+    assert (p["title"], p["count"], p["rule"], p["names"]) == (title, 5, "vpn_1", {f"s{i}.example.com": 1 for i in range(5)})
+
+
+def test_names_without_an_address_are_one_problem():
+    (p,) = _problems([SITE.format(i, f"s{i}.example.com", 443, "vpn_1", f"lookup s{i}.example.com: {why}") for i, why in enumerate(("NXDOMAIN", "empty result", "NXDOMAIN"))])
+    assert (p["title"], p["detail"], p["count"]) == ("Sites of rule vpn_1 have no address", "The DNS server knows no address for these names.", 3)
+
+
+def test_other_rules_servers_and_causes_stay_apart():
+    site = "a.example.com"
+    lines = [SITE.format(1, site, 443, rule, REFUSED.format(1)) for rule in ("vpn_1", "vpn_2", "direct")]
+    lines += [SITE.format(1, site, 443, "vpn_1", "i/o timeout")]
+    lines += [SERVER.format(site, tag, site) for tag in ("main-1-out", "main-2-out", "video-1-out")]
+    lines += [SERVER.format(site, "main-1-out", site).replace("context deadline exceeded", why) for why in ("connect: connection refused", "context canceled")]
+    lines += [f"Tue Dec 22 15:23:14 2026 user.notice podkop: [error] {x}: list {i} failed after {i}m1s" for x in ("Rule 'main'", "Rule 'video'", "vpn_1", "vpn_2") for i in (1, 2)]
+    config = {"sections": [*CFG["sections"], {"name": "video", "type": "section", "options": {
+        "connection_type": "proxy", "proxy_config_type": "urltest", "urltest_proxy_links": ["vless://u@v1.example.com:443#City 1", "vless://u@v2.example.com:443#City 1"]}}]}
+    assert sorted(p["title"] for p in _problems(lines, config=config)) == sorted([
+        "Sites of rule vpn_1 refuse the connection", "Sites of rule vpn_2 refuse the connection", "Sites opened directly refuse the connection",
+        "Sites of rule vpn_1 do not answer", "Server City 1 of rule main does not answer", "Server City 2 of rule main does not answer",
+        "Server City 1 (video-1-out) of rule video does not answer",                       # (two servers have this name)
+        "Server City 1 of rule main refuses the connection",
+        "Connections through server City 1 of rule main fail: cancelled before it opened",
+        *(f"podkop: {x}: list 2 failed after 2m1s" for x in ("Rule 'main'", "Rule 'video'", "vpn_1", "vpn_2"))])
 
 
 def test_ten_names_at_most_and_nothing_from_nothing():
@@ -236,6 +297,31 @@ def test_the_problems_api(tmp_path):
         assert c.get("/api/routers/1/logs/summary").status_code == 404 == c.get("/api/routers/7/logs/problems").status_code
 
 
+def test_the_lines_of_a_problem_are_its_own(tmp_path):
+    fallback = SB + "WARN[0000] dns: no provider DNS fallback for server vpn_1-domain-resolver: bind_interface pkvpn of outbound vpn_1-out"
+    off = [VPN_OPEN.format("a.example.com"), VPN_DNS.format("b.example.com")] * 2
+    refused = [SITE.format(i, "c.example.com", 443, "vpn_1", REFUSED.format(i)) for i in range(3)]
+    lines = [*refused, SITE.format(1, "d.example.com", 443, "vpn_1", "lookup d.example.com: NXDOMAIN"), fallback, PAUSED, MORE.format(15, "e.example.com"), *off,
+             SB + "WARN[0000] outbound/urltest[main-urltest-out]: switched from outbound main-4-out to main-1-out", SERVER.format("f.example.com", "main-4-out", "f.example.com")]
+    with _client(tmp_path) as c:
+        t = time.time() - 600
+        c.db.add_logs(1, [(t + i, x, "sing-box", podkop.parse_log(x)["level"]) for i, x in enumerate(lines)])
+        found = {p["title"]: p for p in c.get("/api/routers/1/logs/problems").json()["problems"]}
+        get = lambda key, **more: c.get("/api/routers/1/logs", params={"problem": key, "since": t - 60, "until": t + 60, **more}).json()  # noqa: E731
+        assert [r["line"] for r in get(found["The VPN is not connected"]["key"])] == off
+        assert [r["line"] for r in get(found["Sites of rule vpn_1 refuse the connection"]["key"])] == refused
+        for p in found.values():
+            rows = get(p["key"], level="warn,error")
+            assert len(rows) == (1 if p["kind"] == "dns_name" else p["count"]), p
+            assert {r["problem"] for r in rows} == {p["key"]} and (rows[0]["t"], rows[-1]["t"]) == (p["first"], p["last"])
+        # the other filters go with it, the limit counts its lines, and the file has the same ones
+        key = found["The VPN is not connected"]["key"]
+        assert [r["line"] for r in get(key, q="b.example", limit=1)] == [off[3]]
+        assert [r["line"] for r in c.get("/api/routers/1/logs", params={"problem": key, "since": t - 60, "limit": 1}).json()] == off[:1]
+        text = c.get("/api/routers/1/logs.txt", params={"problem": key}).text
+        assert text.count("\n") == 5 and "c.example.com" not in text
+
+
 def test_the_routers_own_log_has_the_time_too(tmp_path, monkeypatch):
     from test_web import FakeRouter
 
@@ -248,7 +334,7 @@ def test_the_routers_own_log_has_the_time_too(tmp_path, monkeypatch):
         monkeypatch.setattr(FakeRouter, "status", {"router": {"utc_offset": "+0300"}})
         (r,) = c.get("/api/routers/1/logs/recent").json()
         assert r["t"] == dt.datetime(2026, 12, 22, 12, 23, 14, tzinfo=dt.timezone.utc).timestamp()
-        assert r["short"]["why"] == "the VPN is not connected"
+        assert r["short"]["why"] == "the VPN is not connected" and r["problem"] == "vpn|vpn_1"
 
 
 # --- messages for reading -------------------------------------------------------------------------------
@@ -298,13 +384,13 @@ def test_rows_and_live_messages_have_it(tmp_path):
     hub._on_message(rt, {"type": "log", "line": VPN_OPEN.format("a.example.com")})
     hub._on_message(rt, {"type": "log", "line": PAUSED})
     want = {"what": "a.example.com:443", "via": "vpn_1", "why": "the VPN is not connected"}
-    assert [m["short"] for m in sent if m["type"] == "log"] == [want, None]
+    assert [(m["short"], m["problem"]) for m in sent if m["type"] == "log"] == [(want, "vpn|vpn_1"), (None, "dns_server|dns-server")]
     with _client(tmp_path) as c:
         c.db.add_log(1, VPN_OPEN.format("a.example.com"), "sing-box", "error")
         c.db.add_log(1, PAUSED, "sing-box", "warn")
         rows = c.get("/api/routers/1/logs").json()
-        assert [r["short"] for r in rows] == [want, None]
-        assert set(rows[0]) == {"id", "router_id", "t", "line", "source", "level", "time", "msg", "short"}
+        assert [(r["short"], r["problem"]) for r in rows] == [(want, "vpn|vpn_1"), (None, "dns_server|dns-server")]
+        assert set(rows[0]) == {"id", "router_id", "t", "line", "source", "level", "time", "msg", "short", "problem"}
 
 
 # --- the lines the manager missed ------------------------------------------------------------------------

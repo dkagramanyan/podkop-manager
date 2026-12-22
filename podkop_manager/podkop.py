@@ -927,16 +927,19 @@ _REASONS = [(re.compile(rx, re.I), text) for rx, text in (
 def _why(reason: str, vpn: bool) -> str:
     if NO_INTERFACE in reason:
         return "the VPN is not connected" if vpn else "the network interface is missing"
-    known = next((text for rx, text in _REASONS if rx.search(reason)), "")
-    return known or (reason if len(reason) <= 120 else reason[:119] + "…")
+    return next((text for rx, text in _REASONS if rx.search(reason)), reason)
+
+
+def shorten(text: str) -> str:
+    return text if len(text) <= 120 else text[:119] + "…"
 
 
 def log_reason(p: dict) -> dict | None:
     """A failure in sing-box's log (p: parse_log's fields) in plain words:
     {"what": the site, "via": the server's tag, a rule or "direct", "why",
-    "tag": sing-box's name of the outbound, "vpn": a VPN rule whose tunnel is
-    down}; None in them: the line does not say. None: no failure of a
-    connection or a lookup."""
+    "cause": why without a count and as long as it is, "vpn": a VPN rule whose
+    tunnel is down}; None in them: the line does not say. None: no failure of
+    a connection or a lookup."""
     if p["source"] != "sing-box" or p["level"] not in ("warn", "error", "noise"):
         return None
     msg, _, context = p["msg"].partition(REQUEST)
@@ -944,11 +947,11 @@ def log_reason(p: dict) -> dict | None:
         server, more, span, name, reason = m.groups()
         rule = server.removesuffix("-domain-resolver")
         vpn = NO_INTERFACE in (reason or "") and rule != server
-        why = _why(reason or "", vpn)
-        if why in ("", "no answer in time"):
-            why = "no DNS answer in time" if why else "no DNS answer"
-        return {"what": name, "via": rule if rule != server else None, "why": why + (f" ({more} more failed in {span})" if more else ""),
-                "tag": None, "vpn": vpn}
+        cause = _why(reason or "", vpn)
+        if cause in ("", "no answer in time"):
+            cause = "no DNS answer in time" if cause else "no DNS answer"
+        return {"what": name, "via": rule if rule != server else None, "why": shorten(cause) + (f" ({more} more failed in {span})" if more else ""),
+                "cause": cause, "vpn": vpn}
     if not (dest := _DEST.search(msg)) and "listen packet connection" not in msg and " closed: " not in msg:
         return None
     # what follows the last outbound (or what was closed, or refused) is the reason
@@ -966,7 +969,8 @@ def log_reason(p: dict) -> dict | None:
     via = "direct" if tag == "direct-out" else tag if SERVER_TAG.fullmatch(tag) else re.sub(r"(?:-urltest)?-out$", "", tag)
     what = dest[1] if dest else known.get("destination") or ("UDP traffic" if "listen packet" in msg else None)
     vpn = NO_INTERFACE in reason and kind == "direct" and via != "direct"
-    return {"what": what, "via": via or None, "why": _why(reason, vpn), "tag": tag or None, "vpn": vpn}
+    cause = _why(reason, vpn)
+    return {"what": what, "via": via or None, "why": shorten(cause), "cause": cause, "vpn": vpn}
 
 
 def short_log(p: dict) -> dict | None:

@@ -536,7 +536,8 @@ class Hub:
                 self._server_error(rt, observation)
                 self._urltest_switch(rt, observation)
             if not stored:
-                self.publish({"type": "log", "router_id": rt.id, "line": line, "t": time.time(), **p, "short": podkop.short_log(p)})
+                self.publish({"type": "log", "router_id": rt.id, "line": line, "t": time.time(), **p,
+                              "short": podkop.short_log(p), "problem": reliability.problem_key(p)})
             return
         data = {k: v for k, v in m.items() if k not in ("id", "t", "type")}
         if typ == "server_switched":        # the servers' names, for the message and the events list
