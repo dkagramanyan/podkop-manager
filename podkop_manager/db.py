@@ -305,7 +305,8 @@ class DB:
         self.x("DELETE FROM events WHERE t < ?", now - event_days * 86400)
         self.x("DELETE FROM key_usage WHERE t < ?", now - 60 * 86400)
         self.x("DELETE FROM traffic WHERE hour < ?", now - 60 * 86400)
-        for table in ("connection_checks", "observations", "switches"):
+        self.x("DELETE FROM observations WHERE t < ?", now - log_days * 86400)       # (they quote the log's lines)
+        for table in ("connection_checks", "switches"):
             self.x(f"DELETE FROM {table} WHERE t < ?", now - 14 * 86400)
         self.x("DELETE FROM incidents WHERE last < ?", now - 14 * 86400)
         self.x("DELETE FROM load WHERE t < ?", now - routerload.KEEP_DAYS * 86400)

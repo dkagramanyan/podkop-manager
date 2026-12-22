@@ -466,21 +466,27 @@ guard_lists_start() {
 
 # guard_resolve_job: the addresses the strict sections' own domains resolve
 # to now (outside resolvers, podkop's fake answers skipped), for devices that
-# bring their own DNS; in the background, the daemon is poked when done
+# bring their own DNS; in the background, the daemon is poked when done. A
+# round in which no name got an answer (the line or the resolvers are down)
+# keeps the old list; the next one comes after GUARD_RETRY minutes.
 guard_resolve_job() {
   exec 5> "$RUN/guard/resolve.lock"; flock -n 5 || return 0
   : > "$RUN/guard/resolved.t"
   head -n "$GUARD_RESOLVE_MAX" "$RUN/guard/own-domains" 2>/dev/null | while IFS= read -r _gh; do
-    _ga=$(resolve_host "$_gh"); [ -n "$_ga" ] && printf '%s\n' "$_ga" >> "$RUN/guard/resolved.t"
+    _ga=$(resolve_all "$_gh"); [ -n "$_ga" ] && printf '%s\n' "$_ga" >> "$RUN/guard/resolved.t"
   done
-  sort -u "$RUN/guard/resolved.t" > "$RUN/guard/resolved.n" && mv "$RUN/guard/resolved.n" "$RUN/guard/resolved"
+  if [ -s "$RUN/guard/resolved.t" ]; then
+    sort -u "$RUN/guard/resolved.t" > "$RUN/guard/resolved.n" && mv "$RUN/guard/resolved.n" "$RUN/guard/resolved"
+  else touch "$RUN/guard/resolve.failed"; fi
   rm -f "$RUN/guard/resolved.t"
   touch "$RUN/guard/poke"
 }
 guard_resolve_start() {
-  if [ -s "$RUN/guard/own-domains" ] && command -v resolve_host >/dev/null 2>&1 &&
-     { [ ! -f "$RUN/guard/resolved" ] || [ -z "$(find "$RUN/guard/resolved" -mmin "-$GUARD_RESOLVE_AGE" 2>/dev/null)" ]; }; then
+  if [ -s "$RUN/guard/own-domains" ] && command -v resolve_all >/dev/null 2>&1 &&
+     { [ ! -f "$RUN/guard/resolved" ] || [ -z "$(find "$RUN/guard/resolved" -mmin "-$GUARD_RESOLVE_AGE" 2>/dev/null)" ] ||
+       { [ -f "$RUN/guard/resolve.failed" ] && [ -z "$(find "$RUN/guard/resolve.failed" -mmin "-$GUARD_RETRY" 2>/dev/null)" ]; }; }; then
     touch "$RUN/guard/resolved" 2>/dev/null       # not again before the job is done
+    rm -f "$RUN/guard/resolve.failed"
     # no lock of the caller's goes along: resolving takes minutes, and an
     # inherited apply lock would stop applies, self-heal and recovery for as long
     ( guard_resolve_job ) </dev/null >/dev/null 2>&1 4>&- 6>&- 7>&- 8>&- 9>&- &
@@ -592,12 +598,14 @@ guard_build_locked() {
 # kill-switch rule's traffic would go out direct. /etc/init.d/podkop-guard
 # (see install.sh) loads the copy before the firewall and dnsmasq start.
 # Written only when the rules' settings or the sizes of their lists change,
-# not when addresses are resolved again every hour (flash); a build made
+# not when addresses are resolved again every hour (flash; once more when the
+# copy has none of them yet and there are some now); a build made
 # before the lists are back (just booted) does not replace a fuller copy.
 guard_boot_save() {
   _bk=$(printf '%s%s%s %s' "$(printf '%s' "$1" | jq -cS "${FP_JQ:-.}" 2>/dev/null)" "$2" \
     "$(wc -l < "$RUN/guard/subnets")" "$(wc -l < "$RUN/guard/domains")" | md5sum | cut -c 1-32)
-  [ "$(cat "$ETC/guard.key" 2>/dev/null)" = "$_bk" ] && [ -s "$ETC/guard.nft" ] && return 0
+  [ "$(cat "$ETC/guard.key" 2>/dev/null)" = "$_bk" ] && [ -s "$ETC/guard.nft" ] &&
+    { [ ! -s "$RUN/guard/res.conf" ] || grep -q "^table inet $GUARD_RTABLE" "$ETC/guard.nft"; } && return 0
   if [ -s "$ETC/guard.nft" ] && [ -s "$RUN/guard/want" ]; then
     while IFS="$TAB" read -r _ _bf; do
       case "$_bf" in *.srs) _bf="${_bf%.srs}.json" ;; esac

@@ -412,12 +412,13 @@ export const keyLabels = (w, name) => w.keys.subs.filter((k) => ruleKeys(w, name
 export const keyRule = (w, s) => !w.auto[s.name] && ruleKeys(w, s.name).length > 0
   && ((s.options || {}).connection_type || "proxy") === "proxy" && (s.options || {}).proxy_config_type === "urltest";
 
-// the keys' servers, then the rule's own, each once (a link without its name and fingerprint), as the manager counts them
+// the keys' servers, then the rule's own, each once, as the manager counts them (bare_link in podkop.py)
 export function keyLinks(w, name) {
   const seen = new Set(), out = [];
   const all = [...w.keys.subs.filter((k) => ruleKeys(w, name).includes(k.id)).flatMap((k) => k.links), ...ownLinks(w, name)];
   for (const l of all) {
-    const n = l.split("#")[0].replace(/([?&])fp=[^&#]*&?/, "$1").replace(/[?&]$/, "");
+    const bare = l.split("#")[0], varies = /[?&]security=reality(&|$)/.test(bare) ? /^[?&](fp|sid|spx)=/ : /^[?&]fp=/;
+    const n = bare.split(/(?=[?&])/).filter((x) => !varies.test(x)).join("").replace(/[?&]/g, "&");
     if (!seen.has(n)) { seen.add(n); out.push(l); }
   }
   return out;

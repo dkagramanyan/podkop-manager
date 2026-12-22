@@ -18,6 +18,7 @@ INTERVALS = (30, 60, 120, 300, 600)
 # seconds while another rule's do (a stuck sing-box, podkop's IP lists gone)
 RESTART_AFTERS = (300, 600, 900, 1800)
 RESTART_PAUSE = 3600     # s between two such restarts of one router
+RESTART_RETRY = 300      # ... after one the router refused as busy
 PER_RULE = 3          # sites a rule may be given
 AUTO = 1              # sites taken from a rule by itself: its first domain (often the site itself;
                       # later ones are often CDN names without a site, e.g. facebook.net)

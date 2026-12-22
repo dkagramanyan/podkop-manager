@@ -12,7 +12,7 @@ import base64
 import datetime as dt
 import re
 
-from .podkop import link_host, link_name
+from .podkop import bare_link, link_host, link_name
 
 GB = 1024 ** 3
 DAY = 86400
@@ -36,10 +36,7 @@ def parse_title(header: str) -> str:
     return header.strip()
 
 
-def norm(link: str) -> str:
-    """A link without its #name and TLS fingerprint, to match the same server in
-    different lists (the manager may have changed the fingerprint)."""
-    return re.sub(r"([?&])fp=[^&#]*&?", r"\1", link.split("#", 1)[0].strip()).rstrip("?&")
+norm = bare_link      # to match the same server in different lists
 
 
 def mask(url: str) -> str:
@@ -60,12 +57,23 @@ def shown(key: dict) -> str:
 
 
 def link_index(keys: list) -> dict:
-    """norm(link) -> key id, for every link of every key."""
-    out = {}
+    """norm(link) -> key id, for every link of every key; also the link without
+    its sni, where that names one key only (see key_of)."""
+    out, loose = {}, {}
     for k in keys:
         for link in (k["links"] if k["kind"] == "sub" else [k["url"]]):
             out.setdefault(norm(link), k["id"])
+            loose.setdefault(norm(link, loose=True), set()).add(k["id"])
+    for link, ids in loose.items():
+        if len(ids) == 1:
+            out.setdefault(link, *ids)
     return out
+
+
+def key_of(index: dict, link: str) -> int | None:
+    """The key a link belongs to (index: link_index), also when the panel gave
+    the server another sni at this read."""
+    return index.get(norm(link)) or index.get(norm(link, loose=True))
 
 
 def key_label(key: dict) -> str:

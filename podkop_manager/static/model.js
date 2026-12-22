@@ -174,7 +174,7 @@ export function diffSummary(diff) {
 // --- events ---------------------------------------------------------------------------------
 
 export const EVENT_TEXT = {
-  applied: (d) => (d.hot ? "Servers applied, sing-box reloaded them without a podkop restart" : d.restarted ? "Settings applied, podkop restarted" : "Settings saved, podkop is stopped"),
+  applied: (d) => (d.hot ? (d.reloaded === false ? "Servers applied, nothing for sing-box to reload" : "Servers applied, sing-box reloaded them without a podkop restart") : d.restarted ? "Settings applied, podkop restarted" : "Settings saved, podkop is stopped"),
   reverted: (d) => `Change undone: ${d.reason}`,
   revert_failed: (d) => `Change failed and podkop does not run with the old settings either: ${d.revert_reason}`,
   apply_interrupted: (d) => d.message || "A change was cut off (reboot?): the old settings are back",
@@ -200,6 +200,7 @@ export const EVENT_TEXT = {
   server_up: (d) => `${d.section}: watched server ${d.name} answers again${d.down_for ? ` after ${Math.round(d.down_for / 60)} min` : ""}`,
   server_switched: (d) => `${d.section}: ${d.from_name || d.from} ${d.reason === "test" ? "failed podkop's test" : `did not open ${d.site}`}; switched to ${d.to_name || d.to}${d.held ? ", held there" : ` for ${Math.round((d.lease || 1800) / 60)} min`}`,
   group_degraded: (d) => `${d.section}: its servers keep failing real connections (${d.bursts} bursts in ${d.minutes} min: ${(d.servers || []).join(", ")})`,
+  server_not_moved: (d) => `${d.section}: ${d.why}; not moved to another server: ${d.reason}`,
   lists_restored: (d) => `podkop's IP lists did not download (${LISTS_WHY[d.why] || d.why}); ${d.count} subnets put back from ${listsFrom(d.from)}`,
   podkop_restart_sites: (d) => `Sites of ${(d.rules || []).join(", ")} did not open for ${d.minutes} min while other rules worked; podkop restarted`,
   podkop_restart_failed: (d) => `podkop could not be restarted for ${(d.rules || []).join(", ")}: ${d.message || ""}`,
@@ -266,7 +267,7 @@ export const EVENT_DOT = {
   heal_probe_failed: "bad", heal_no_probe: "warn", stale_probe_not_used: "warn",
   agent_upgraded: "ok", agent_upgrade_failed: "bad", scheduled: "accent", schedule_failed: "bad",
   pinned: "accent", pin_cleared: "accent", pin_restored: "accent",
-  server_down: "bad", server_up: "ok", server_switched: "warn", server_switch_ended: "accent", server_bad: "warn", group_degraded: "warn",
+  server_down: "bad", server_up: "ok", server_switched: "warn", server_switch_ended: "accent", server_bad: "warn", group_degraded: "warn", server_not_moved: "warn",
   lists_restored: "warn", podkop_restart_sites: "warn", podkop_restart_failed: "bad",
 };
 

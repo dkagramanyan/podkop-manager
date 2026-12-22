@@ -368,11 +368,29 @@ def tag_links(config: dict) -> dict:
 SERVER_TAG = re.compile(r"\w+-(?:fallback-)?\d+-out")
 
 
+def tag_rule(tag: str) -> str:
+    """The rule a server's tag belongs to ("" for any other tag); a rule's name has no dash."""
+    return tag.split("-", 1)[0] if SERVER_TAG.fullmatch(tag) else ""
+
+
+def bare_link(link: str, loose: bool = False) -> str:
+    """A link without its #name and without what differs between two reads of
+    the same server: the fingerprint, which the manager may change
+    (fix_fingerprint), and a REALITY link's sid and spx, which 3x-ui picks anew
+    for every request. loose: without a REALITY link's sni too (also picked anew
+    when the server has several); two servers behind one address may differ
+    only by it."""
+    link = link.split("#", 1)[0].strip()
+    drop = "fp"
+    if re.search(r"[?&]security=reality(?:&|$)", link):
+        drop = "fp|sid|spx|sni" if loose else "fp|sid|spx"
+    return re.sub(rf"(?<=[?&])(?:{drop})=[^&]*&?", "", link).rstrip("?&")
+
+
 def server_key(link: str) -> str:
-    """One server, however its link is written: without its name (#...) and
-    without the fingerprint the manager may change (fix_fingerprint)."""
-    base, _, query = link.split("#", 1)[0].partition("?")
-    params = sorted(x for x in query.split("&") if x and not x.startswith("fp="))
+    """One server, however its link is written (bare_link, its parameters in any order)."""
+    base, _, query = bare_link(link).partition("?")
+    params = sorted(x for x in query.split("&") if x)
     return base + ("?" + "&".join(params) if params else "")
 
 
@@ -782,6 +800,24 @@ _NOISE = re.compile(r"exchanges? failed .*\.(?:in-addr|ip6)\.arpa\.? IN PTR\b"
                     r"|: route ip\+net : no such network interface"
                     # proxy auto-discovery that devices try in every network (wpad.<their domain>)
                     r"|open connection to wpad\.[^\s:]*:\d+ using outbound/direct\[direct-out\]: lookup wpad\.")
+# ... and so are the lines other programs write every hour or at every VPN start and stop while all
+# is well: whole texts only, a failure in similar words stays visible
+_ROUTINE = {
+    "vpn": re.compile(r"Pushed option removed by filter: '.*'"
+                      r"|VERIFY OK: depth=\d+, .*|VERIFY E?KU OK|Validating certificate extended key usage"
+                      r"|\+\+ Certificate has EKU \((?:str|oid)\) (.+), expects \1"
+                      r"|net_iface_new: add \S+ type \S+|net_iface_mtu_set: mtu \d+ for \S+|net_iface_up: set \S+ up"
+                      r"|net_iface_del: delete \S+|net_addr_v[46]_(?:add|del): [\da-fA-F.:]+(?:/\d+)? dev \S+"
+                      # a normal stop (SIGTERM), and advice about the configuration at each start
+                      r"|event_wait : Interrupted system call \(fd=-?\d+,code=4\)"
+                      r"|Attempting to send data packet while data channel offload is in use\. Dropping packet"
+                      r"|WARNING: this configuration may cache passwords in memory -- .*"),
+    "podkop": re.compile(r"Importing community subnet lists for '[^']*' section|Adding \d+ elements to nft set \S+"
+                         r"|✅ DNS check passed|✅ GitHub connection check passed(?: \(via proxy\))?"
+                         r"|📥 Downloading and processing lists\.\.\."),
+    "crond": re.compile(r"USER \S+ pid +\d+ cmd /usr/bin/podkop list_update"),
+    "agent": re.compile(r"strict guard: \d+ domains, \d+ subnets, \d+ resolved addresses"),
+}
 
 
 class RequestLogContext:
@@ -822,7 +858,7 @@ class RequestLogContext:
 
 def parse_log(line: str) -> dict:
     """time (router's clock), source (podkop, sing-box, engine, agent, vpn), level
-    (debug, info, warn, error, or noise: see _NOISE) and the message of one syslog line."""
+    (debug, info, warn, error, or noise: see _NOISE and _ROUTINE) and the message of one syslog line."""
     m = _LOG.match(line)
     if not m:
         return {"time": "", "source": "", "level": "info", "msg": line}
@@ -850,6 +886,6 @@ def parse_log(line: str) -> dict:
         source = "podkop"
     else:
         source = tag
-    if source == "sing-box" and _NOISE.search(msg):
+    if source == "sing-box" and _NOISE.search(msg) or source in _ROUTINE and _ROUTINE[source].fullmatch(msg):
         level = "noise"
     return {"time": time_, "source": source, "level": level, "msg": msg}

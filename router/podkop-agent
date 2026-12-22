@@ -12,7 +12,7 @@
 # $SSH_ORIGINAL_COMMAND, requests come as JSON on stdin, answers go as JSON to
 # stdout: {"v":1,"ok":true,"data":...} or {"v":1,"ok":false,"error":{...}}.
 
-AGENT_VERSION="0.39.0"
+AGENT_VERSION="0.40.0"
 PROTO=1
 ETC=/etc/podkop-agent
 RUN=/tmp/podkop-agent
@@ -279,13 +279,12 @@ proxies_json() {
 
 # static_json: what "status" tells about the router and the installed programs;
 # read once and kept in RAM until one of the programs (or the agent) changes,
-# so a status call does not start sing-box and podkop every 30 s
+# so a status call does not start sing-box and podkop every 30 s. (By inode,
+# size and date, not by age: a package's file carries the date of its build.)
 static_json() {
   _sj="$RUN/static.json"; _sb=$(command -v sing-box)
-  if [ -s "$_sj" ] && [ "$_sj" -nt /usr/bin/podkop ] && [ "$_sj" -nt "$0" ] &&
-     { [ -z "$_sb" ] || [ "$_sj" -nt "$_sb" ]; } && { [ ! -x "$PROBE" ] || [ "$_sj" -nt "$PROBE" ]; }; then
-    cat "$_sj"; return
-  fi
+  _si=$(ls -liL /usr/bin/podkop "${_sb:-/usr/bin/sing-box}" "$PROBE" "$0" 2>/dev/null)
+  if [ -s "$_sj" ] && [ "$_si" = "$(cat "$RUN/static.id" 2>/dev/null)" ]; then cat "$_sj"; return; fi
   _sv=$(sing-box version 2>/dev/null)
   jq -nc --arg model "$(cat /tmp/sysinfo/model 2>/dev/null)" \
     --arg os "$(sed -n "s/^DISTRIB_DESCRIPTION='\(.*\)'/\1/p" /etc/openwrt_release 2>/dev/null)" \
@@ -296,7 +295,7 @@ static_json() {
     --arg rev "$(printf '%s\n' "$_sv" | sed -n '1s/.*-pdk-r\([0-9][0-9]*\).*/\1/p')" \
     --arg pb "$([ -x "$PROBE" ] && sed -n 's/^VERSION="\(.*\)"/\1/p' "$PROBE")" \
     '{model: $model, os: $os, podkop: $pk, singbox: $sb, features: ($feat | split(",") | map(select(. != ""))),
-      engine: ($eng == "1"), engine_rev: ($rev | tonumber? // null), probe: $pb}' > "$_sj.t" && mv "$_sj.t" "$_sj"
+      engine: ($eng == "1"), engine_rev: ($rev | tonumber? // null), probe: $pb}' > "$_sj.t" && mv "$_sj.t" "$_sj" && printf '%s\n' "$_si" > "$RUN/static.id"
   cat "$_sj"
 }
 
@@ -314,8 +313,14 @@ dns_ok() {
   return 1
 }
 
+# line_down: the provider's line does not answer, so DNS through the router
+# cannot: that says nothing about podkop's settings
+LINE_DOWN="the provider's line is down, DNS was not checked"
+line_down() { command -v heal_wan >/dev/null 2>&1 && ! heal_wan; }
+
 # health <marker>: after a restart, wait until podkop runs every section's
-# outbound and DNS answers; on failure the reason goes to stdout
+# outbound and DNS answers; on failure the reason goes to stdout (LINE_DOWN
+# there with success: all but DNS was checked)
 health() {
   _w=0
   while :; do
@@ -350,7 +355,10 @@ health() {
   done
   _w=0
   until dns_ok; do
-    [ "$_w" -ge 20 ] && { echo "DNS through the router does not answer"; return 1; }
+    if [ "$_w" -ge 20 ]; then
+      if line_down; then echo "$LINE_DOWN"; return 0; fi
+      echo "DNS through the router does not answer"; return 1
+    fi
     sleep 2; _w=$((_w + 2))
   done
   return 0
@@ -447,8 +455,9 @@ podkop_build() (
 # hot_apply <marker> [force]: podkop runs; its new sing-box config goes in and
 # sing-box reloads it; fails (and the caller restarts podkop) when anything
 # is off. On failure the reason goes to stdout. A config sing-box already has
-# is no reload (a reload cuts every connection), unless "force" (an apply:
-# its rule-set files changed).
+# is no reload (a reload cuts every connection), unless "force" (an apply that
+# changed its rule-set files). With success stdout says "not reloaded" then,
+# or LINE_DOWN.
 hot_apply() {
   _hp=$(singbox_pid)
   if [ -z "$_hp" ] || [ "$(podkop_start_state)" != 0 ]; then echo "podkop is not fully running"; return 1; fi
@@ -456,9 +465,11 @@ hot_apply() {
   if [ -z "$_cp" ] || [ ! -f "$_cp" ]; then echo "no sing-box config file"; return 1; fi
   _hb="$RUN/hot.$$.json"
   rm -f "$_hb" "$_hb.err"
+  _bt=$(date +%s)
   if ! podkop_build "$_hb" || [ -s "$_hb.err" ] || ! jq -e '.outbounds' "$_hb" >/dev/null 2>&1; then
     echo "podkop could not build the config: $(head -n 1 "$_hb.err" 2>/dev/null)"; rm -f "$_hb" "$_hb.err"; return 1
   fi
+  echo $(( $(date +%s) - _bt )) > "$RUN/build.s"      # (run_apply logs it)
   cp "$_hb" "$_hb.base"            # podkop's own build, for protect_ok
   if command -v heal_filter >/dev/null 2>&1; then
     if ! { heal_filter "$_hb" "$_hb.s" && mv "$_hb.s" "$_hb"; }; then
@@ -482,7 +493,7 @@ hot_apply() {
   if ! protect_ok "$_hb.base" "$_hb"; then rm -f "$_hb" "$_hb.base" "$_hb.err"; echo "the change would alter a protected rule"; return 1; fi
   rm -f "$_hb.base"
   if [ "${2:-}" != force ] && cmp -s "$_hb" "$_cp"; then
-    rm -f "$_hb" "$_hb.err"; logger -t podkop-agent "$1: sing-box has these settings already, not reloaded"; return 0
+    rm -f "$_hb" "$_hb.err"; logger -t podkop-agent "$1: sing-box has these settings already, not reloaded"; echo "not reloaded"; return 0
   fi
   logger -t podkop-agent "$1"
   if ! cmp -s "$_hb" "$_cp"; then
@@ -513,7 +524,7 @@ hot_apply() {
   if command -v strict_enforce >/dev/null 2>&1 && [ -s "$ETC/strict" ]; then
     mkdir -p "$RUN/heal"; printf '%s' "$_p" > "$RUN/heal/proxies.json"; strict_enforce "$RUN/heal/proxies.json" "$_cp"
   fi
-  dns_ok || { sleep 2; dns_ok; } || { echo "DNS through the router does not answer"; return 1; }
+  dns_ok || { sleep 2; dns_ok; } || { line_down && echo "$LINE_DOWN"; } || { echo "DNS through the router does not answer"; return 1; }
 }
 
 # --- dead servers: connections don't hang ------------------------------------------
@@ -646,6 +657,13 @@ link_tag() {
   done
 }
 
+# pins_lost: a pinned link is not in podkop's settings any more (its pin goes at a reload)
+pins_lost() {
+  [ -s "$ETC/pins" ] || return 1
+  while IFS="$TAB" read -r _s _h; do [ -n "$(link_tag "$_s" "$_h")" ] || return 0; done < "$ETC/pins"
+  return 1
+}
+
 select_server() { podkop clash_api set_group_proxy "$1-out" "$2" 2>/dev/null | jq -e '.success' >/dev/null 2>&1; }
 
 # reapply_pins [quiet]: after a restart or a reload podkop's selectors start on
@@ -717,7 +735,9 @@ run_apply() {
   fi
   _bad=$(check_names "$_new")
   [ -z "$_bad" ] || { job_end "$_id" rejected "\"$_bad\" is not a valid name"; return; }
+  _vs=$(date +%s)
   _probs=$(validate "$_new")
+  _vs=$(( $(date +%s) - _vs ))
   if [ "$_probs" != "[]" ]; then
     job_end "$_id" rejected "podkop would not start with these settings" "$(jq -nc --argjson p "$_probs" '{problems: $p}')"
     return
@@ -732,7 +752,8 @@ run_apply() {
   # survives a reboot: the daemon puts the backup back if this apply never ends
   printf '%s\t%s\n' "$_id" "$_bak" > "$ETC/apply-pending" || { job_end "$_id" failed "could not write $ETC/apply-pending"; return; }
   install_config "$RUN/stage/podkop" || { rm -f "$ETC/apply-pending"; job_end "$_id" failed "could not write $CFG"; return; }
-  _x=$(jq -nc --arg b "$_cur" --arg a "$_nfp" --arg k "$_bak" '{fingerprint_before: $b, fingerprint_after: $a, backup: $k}')
+  _x=$(jq -nc --arg b "$_cur" --arg a "$_nfp" --arg k "$_bak" --argjson v "$_vs" \
+    '{fingerprint_before: $b, fingerprint_after: $a, backup: $k, seconds: {validate: $v}}')
   if [ -f "$ETC/paused" ] || ! podkop_enabled; then
     rm -f "$ETC/apply-pending"
     job_end "$_id" saved "saved; podkop is stopped, so it was not restarted" "$_x"
@@ -740,9 +761,10 @@ run_apply() {
     return
   fi
   # only servers, or only servers and domain lists, changed: sing-box takes
-  # them without a podkop restart
-  _hk=""
-  if servers_only "$RUN/jobs/$_id.old" "$_new"; then _hk="only servers changed"
+  # them without a podkop restart (and without a reload when its config stays
+  # the same, e.g. a server's new name; not when that was a pinned server)
+  _hk=""; _hf=force
+  if servers_only "$RUN/jobs/$_id.old" "$_new"; then _hk="only servers changed"; pins_lost || _hf=""
   elif singbox_only "$RUN/jobs/$_id.old" "$_new"; then _hk="only servers, domain lists and domain-only rules changed"; fi
   if [ -n "$_hk" ]; then
     job_set "$_id" '.state = "reloading"'
@@ -750,11 +772,19 @@ run_apply() {
     for _ds in $(domain_sections "$RUN/jobs/$_id.old" "$_new"); do
       [ -f "$_rd/$_ds-user-domains-ruleset.json" ] && mv "$_rd/$_ds-user-domains-ruleset.json" "$RUN/rulesets.bak/"
     done
-    if _hw=$(hot_apply "apply $_id ($_hk)" force); then
+    rm -f "$RUN/build.s"
+    _hw=$(hot_apply "apply $_id ($_hk)" "$_hf"); _hr=$?
+    _bs=$(cat "$RUN/build.s" 2>/dev/null)
+    logger -t podkop-agent "apply $_id: settings checked in $_vs s${_bs:+, config built in $_bs s}"
+    if [ "$_hr" = 0 ]; then
       rm -rf "$RUN/rulesets.bak"
-      save_last_good; rm -f "$ETC/apply-pending"
-      job_end "$_id" applied "applied without restarting podkop ($_hk)" "$(printf '%s' "$_x" | jq -c '. + {hot: true}')"
-      event applied "$(jq -nc --arg j "$_id" '{job: $j, restarted: true, hot: true}')"
+      _nt=""; _rl=true
+      case "$_hw" in *"not reloaded") _rl=false ;; *"$LINE_DOWN") _nt="; $LINE_DOWN" ;; esac
+      [ -n "$_nt" ] || save_last_good      # (without DNS the settings are not proven)
+      rm -f "$ETC/apply-pending"
+      job_end "$_id" applied "applied without restarting podkop ($_hk)$_nt" \
+        "$(printf '%s' "$_x" | jq -c --argjson r "$_rl" --argjson b "${_bs:-null}" '. + {hot: true, reloaded: $r} | .seconds.build = $b')"
+      event applied "$(jq -nc --arg j "$_id" --argjson r "$_rl" '{job: $j, restarted: true, hot: true, reloaded: $r}')"
       return
     fi
     # sing-box still runs the old config: its rule-set files go back
@@ -765,8 +795,9 @@ run_apply() {
   job_set "$_id" '.state = "restarting"'
   restart_podkop "apply $_id"
   if _why=$(health "apply $_id"); then
-    save_last_good; rm -f "$ETC/apply-pending"; reapply_pins
-    job_end "$_id" applied "applied, podkop is running" "$_x"
+    [ -n "$_why" ] || save_last_good
+    rm -f "$ETC/apply-pending"; reapply_pins
+    job_end "$_id" applied "applied, podkop is running${_why:+; $_why}" "$_x"
     event applied "$(jq -nc --arg j "$_id" '{job: $j, restarted: true}')"
     return
   fi
@@ -945,7 +976,11 @@ LISTS_RETRY_MAX=3600
 LISTS_HANG=300           # s an update may run before it counts as failed
 LISTS_CHUNK=500          # elements in one nft command
 # what the sets are built from: a copy made under other settings is not used
-LISTS_KEY_JQ='[.sections[]? | select(.type == "section") | {n: .name, o: ((.options // {})
+# (rules without lists or subnets put nothing into the sets)
+LISTS_KEY_JQ='[.sections[]? | select(.type == "section")
+  | select((.options // {}) | [.community_lists, .remote_subnet_lists, .local_subnet_lists, .user_subnets, .user_subnets_text]
+      | any(.[]; . != null and . != "" and . != []))
+  | {n: .name, o: ((.options // {})
   | {connection_type, community_lists, remote_subnet_lists, local_subnet_lists, user_subnets, user_subnets_text, user_subnet_list_type})}]
   | sort_by(.n)'
 # podkop's community lists that are subnets (constants.sh: <list>.lst under
@@ -1329,7 +1364,13 @@ daemon() {
     while [ "$_w" -lt 15 ] && [ ! -f "$RUN/guard/poke" ]; do sleep 1; _w=$((_w + 1)); done
     rm -f "$RUN/guard/poke"
     # safe mode: plain podkop, the daemon only shows that it is alive
-    if safe_mode; then _last=""; _down=0; continue; fi
+    if safe_mode; then
+      _last=""; _down=0
+      # (the boot copy's table of resolved addresses goes once podkop runs, as guard_sync does it)
+      if command -v guard_res_off >/dev/null 2>&1 && { [ ! -f "$RUN/guard/res.seen" ] || [ -f "$RUN/guard/res.applied" ]; } &&
+         [ -n "$(singbox_pid)" ] && [ "$(podkop_start_state)" != running ]; then guard_res_off; fi
+      continue
+    fi
     if command -v guard_sync >/dev/null 2>&1; then
       # not while an apply or a recovery restarts podkop: they raise it themselves
       flock -n "$RUN/apply.lock" true && guard_sync
@@ -1803,7 +1844,8 @@ cmd_vpn() {
       rm -f "$RUN/vpn.allow"; _allow=1; fi
     if [ "$_allow" = 1 ]; then
       event vpn_allow "$(jq -nc --argjson a "$(vpn_allow_json)" '{allow: $a}')"
-      if [ -n "$(singbox_pid)" ]; then
+      # (safe mode: saved only; the daemon puts them in when it ends)
+      if [ -n "$(singbox_pid)" ] && ! safe_mode; then
         exec 9> "$RUN/apply.lock"; flock -n 9 || fail busy "an apply is in progress"
         _vh=$(hot_apply "devices of VPN rules changed") || { exec 9>&-; fail recovery_failed "sing-box did not take the change: $_vh"; }
         exec 9>&-
@@ -1919,6 +1961,10 @@ swap_drop() {
   event server_switch_ended "$(jq -nc --arg s "$1" --arg r "$2" '{section: $s, reason: $r}')"
 }
 
+swap_log() { logger -t podkop-agent "server switch $*"; }
+# swap_refuse <code> <message>: fail, with a log line (a hold is asked for again every minute: none)
+swap_refuse() { [ -n "$_hold" ] || swap_log "$_s refused: $2"; fail "$1" "$2"; }
+
 # swap_round (the daemon, every round): a lease that ran out goes back to
 # podkop's own choice; a selector that moved (a reload, a pin, the kill
 # switch) ends the record
@@ -1954,6 +2000,7 @@ swap_round() {
           mv "$RUN/swap.t" "$RUN/swap" ) 6> "$RUN/swap.lock"
         event server_switched "$(jq -nc --arg s "$_xs" --arg f "$_xt" --arg t "$_xh" \
           '{section: $s, from: $f, to: $t, lease: 0, held: true, reason: "test"}')"
+        swap_log "$_xs: $_xt -> $_xh, its server failed the test twice (held rule)"
       fi
     fi
   done < "$RUN/swap.r"
@@ -2001,18 +2048,18 @@ cmd_server_switch() {
   case "$_u" in *[!A-Za-z0-9.:/_?=%-]*) fail bad_request "an https:// address expected" ;; esac
   case "$_l" in ""|*[!0-9]*) fail bad_request "lease in seconds expected" ;; esac
   [ "$_l" = 0 ] || { [ "$_l" -ge 60 ] && [ "$_l" -le 7200 ]; } || fail bad_request "lease of 0 (held) or 60 to 7200 seconds expected"
-  flock -n "$RUN/apply.lock" true || fail busy "configuration is being applied"
+  flock -n "$RUN/apply.lock" true || swap_refuse busy "configuration is being applied"
   # the provider's line is down: every server fails, none would be better
-  ! command -v heal_wan >/dev/null 2>&1 || heal_wan || fail wan_down "the provider's line does not answer"
+  ! command -v heal_wan >/dev/null 2>&1 || heal_wan || swap_refuse wan_down "the provider's line does not answer"
   [ "$(config_json | jq -r --arg s "$_s" '.sections[] | select(.name == $s) | .options.proxy_config_type // ""')" = urltest ] ||
-    fail bad_request "section $_s does not choose its server by URLTest"
-  grep -q "^$_s$TAB" "$ETC/pins" 2>/dev/null && fail pinned "section $_s has a pinned server"
-  _p=$(proxies) && [ -n "$_p" ] || fail podkop_down "the Clash API does not answer (is podkop running?)"
+    swap_refuse bad_request "section $_s does not choose its server by URLTest"
+  grep -q "^$_s$TAB" "$ETC/pins" 2>/dev/null && swap_refuse pinned "section $_s has a pinned server"
+  _p=$(proxies) && [ -n "$_p" ] || swap_refuse podkop_down "the Clash API does not answer (is podkop running?)"
   _cfg=$(uci -q get podkop.settings.config_path); [ -n "$_cfg" ] || _cfg=/etc/sing-box/config.json
   # the server it uses now, and its servers the selector can take
   _now=$(printf '%s' "$_p" | jq -r --arg s "$_s" '.proxies["\($s)-out"].now // "" | if . == "\($s)-urltest-out" then empty else . end')
   [ -n "$_now" ] || _now=$(printf '%s' "$_p" | jq -r --arg s "$_s" '.proxies["\($s)-urltest-out"].now // ""')
-  case "$_now" in *-strict-out) fail closed "the kill switch of $_s is closed: none of its servers answers" ;; esac
+  case "$_now" in *-strict-out) swap_refuse closed "the kill switch of $_s is closed: none of its servers answers" ;; esac
   # hold: the server URLTest chose stays, unless it is one to avoid
   if [ -n "$_hold" ] && [ -n "$_now" ] && ! printf '%s' "$_av" | jq -e --arg n "$_now" 'index($n)' >/dev/null; then
     if swap_active "$_s" && [ "$(printf '%s' "$_p" | jq -r --arg g "$_s-out" '.proxies[$g].now // ""')" = "$_now" ]; then
@@ -2041,17 +2088,24 @@ cmd_server_switch() {
   [ -n "$_res" ] || _res='{}'
   _best=$(printf '%s' "$_res" | jq -r --arg n "$_now" 'to_entries | map(select(.value > 0 and .key != $n)) | sort_by(.value) | first | .key // ""')
   _base=$(jq -nc --arg s "$_s" --arg f "$_now" --argjson r "$_res" '{section: $s, from: $f, results: $r}')
+  _w=${_u#https://}; _w=${_w%%/*}
+  _rt=$(printf '%s' "$_res" | jq -r 'if . == {} then "no server tested" else to_entries
+    | map("\(.key) " + (if .value > 0 then "\(.value) ms" else "no" end)) | join(", ") end')
   if [ -z "$_hold" ] && [ "$(printf '%s' "$_res" | jq -r --arg n "$_now" '.[$n] // 0')" != 0 ]; then
+    swap_log "$_s: stays on $_now, it opens $_w now ($_rt)"
     reply "$(printf '%s' "$_base" | jq -c '. + {switched: false, reason: "its server opens the site now"}')"
   fi
-  [ -n "$_best" ] || reply "$(printf '%s' "$_base" | jq -c '. + {switched: false, reason: "none of its servers opens the site"}')"
-  select_server "$_s" "$_best" || fail clash "could not switch $_s-out to $_best"
-  _w=${_u#https://}; _w=${_w%%/*}
+  if [ -z "$_best" ]; then
+    [ -n "$_hold" ] || swap_log "$_s: stays on $_now, none of its servers opens $_w ($_rt)"
+    reply "$(printf '%s' "$_base" | jq -c '. + {switched: false, reason: "none of its servers opens the site"}')"
+  fi
+  select_server "$_s" "$_best" || swap_refuse clash "could not switch $_s-out to $_best"
   ( flock 6; { awk -F "$TAB" -v s="$_s" '$1 != s' "$RUN/swap" 2>/dev/null
                printf '%s\t%s\t%s\t%s\t%s\n' "$_s" "$_best" "$(if [ "$_l" = 0 ]; then echo 0; else echo $(( $(date +%s) + _l )); fi)" "$_now" "$_w"; } > "$RUN/swap.t"
     mv "$RUN/swap.t" "$RUN/swap" ) 6> "$RUN/swap.lock"
   event server_switched "$(jq -nc --arg s "$_s" --arg f "$_now" --arg t "$_best" --arg w "$_w" --argjson l "$_l" \
     '{section: $s, from: $f, to: $t, site: $w, lease: $l} + (if $l == 0 then {held: true} else {} end)')"
+  swap_log "$_s: $_now -> $_best, $_w ($_rt)"
   reply "$(printf '%s' "$_base" | jq -c --arg t "$_best" --argjson l "$_l" '. + {switched: true, to: $t} + (if $l == 0 then {held: true} else {} end)')"
 }
 
@@ -2237,7 +2291,7 @@ cmd_status() {
       singbox: {version: $fixed.singbox, features: $fixed.features,
                 fds: (if ($fdn | tonumber? // 0) > 0 then {open: ($fdn | tonumber), limit: ($fdm | tonumber? // null)} else null end)},
       fingerprint: $fp, last_good: $lg, pins: $pins, probe: {state: $probe, version: $fixed.probe, cron: $pcron},
-      engine: $fixed.engine, heal: $heal, lists: $lists, proxies: $px[0], ipv6: $v6, watched: $swatch, switched: $swaps,
+      engine: $fixed.engine, engine_rev: $fixed.engine_rev, heal: $heal, lists: $lists, proxies: $px[0], ipv6: $v6, watched: $swatch, switched: $swaps,
       daemon: {beat: ($beat | tonumber? // null)}, safe_mode: $safe, protected: $prot, sentinel: $sent,
       failsafe: (if $fs == "" then null else {time: $fst, message: $fs} end)}')
   rm -f "$RUN/status.$$.px"
@@ -2862,6 +2916,16 @@ resolve_host() {
   done
 }
 
+# resolve_all <name>: all its IPv4 addresses, one a line (the kill switch's list)
+resolve_all() {
+  case "$1" in *[!0-9.]*) ;; *) echo "$1"; return ;; esac
+  for _ns in 77.88.8.8 8.8.8.8; do
+    _a=$(nslookup "$1" "$_ns" 2>/dev/null | awk '/^Name:/ { n = 1; next } n && /^Address/ { sub(/^Address[^:]*: */, ""); sub(/ .*/, "")
+      if ($0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $0 !~ /^198\.1[89]\./) print }')
+    if [ -n "$_a" ]; then printf '%s\n' "$_a"; return; fi
+  done
+}
+
 # resolve: stdin {"hosts": [names]} -> {name: IPv4}, for the servers' networks
 cmd_resolve() {
   _rq=$(head -c 65536)
@@ -3070,7 +3134,7 @@ fi
 
 _cmd=${1:-help}; [ $# -gt 0 ] && shift
 # safe mode: nothing that restarts podkop, reloads sing-box or changes its config
-case "$_cmd" in apply|pin|eligibility|heal-links|probe-start|strict)
+case "$_cmd" in apply|pin|eligibility|heal-links|probe-start|strict|server-switch)
   ! safe_mode || fail safe_mode "safe mode: the router runs plain podkop; leave safe mode first" ;;
 esac
 case "$_cmd" in

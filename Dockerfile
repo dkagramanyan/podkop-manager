@@ -23,6 +23,6 @@ ENV PODKOP_MANAGER_DATA=/data PODKOP_MANAGER_SRC=/app \
 USER podkop-manager
 # "unhealthy" in docker compose ps when the web interface stops answering
 HEALTHCHECK --interval=60s --timeout=5s --start-period=30s --retries=3 \
-  CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PODKOP_MANAGER_LISTEN', ':8080').rsplit(':', 1)[1] + '/health', timeout=4)"
+  CMD python -c "import os, urllib.request; urllib.request.urlopen('http://' + os.environ.get('PODKOP_MANAGER_LISTEN', '127.0.0.1:8080').replace('0.0.0.0', '127.0.0.1') + '/health', timeout=4)"
 ENTRYPOINT ["podkop-manager"]
 CMD ["serve"]
